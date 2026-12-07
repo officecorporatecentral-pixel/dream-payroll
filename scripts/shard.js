@@ -5,7 +5,7 @@
  *   WORKER_URL JOB_ID JOB_TOKEN SHARD SHARDS
  */
 import { renderPayslipPdf, pdfToBase64 } from '../pdf/slip.js';
-import { capReleaseCount, shouldStopAfterPage } from '../engine/runner.js';
+import { capReleaseCount, shardExitCode, shouldStopAfterPage } from '../engine/runner.js';
 
 const base = String(process.env.WORKER_URL || '').replace(/\/$/, '');
 const jobId = process.env.JOB_ID;
@@ -64,9 +64,11 @@ async function main() {
   await api('/api/jobs/' + jobId + '/logs', { shard, messages: ['Shard ' + shard + ' of ' + shards + ' started.'] });
 
   let skipDeferred = false;
+  let sawWork = false;
   for (;;) {
     const page = await api('/api/jobs/' + jobId + '/shard?shard=' + shard + '&shards=' + shards + '&limit=15&skipDeferred=' + (skipDeferred ? '1' : '0'));
     if (!page.items || !page.items.length) break;
+    sawWork = true;
     const outcomes = [];
     const rendered = new Map();
     const renderStart = Date.now();
@@ -97,6 +99,7 @@ async function main() {
       }
       const payload = group.map((item) => ({
         name: item.fileName,
+        folderId: item.folderId || page.folderId || '',
         folderPath: item.folderPath,
         base64: pdfToBase64(rendered.get(item.employeeId)),
       }));
@@ -176,17 +179,19 @@ async function main() {
   }
 
   const total = Date.now() - t0;
-  if (stats.renderCount || stats.uploadCount || stats.emailCount || stats.deferred || stats.failed) {
-    await api('/api/jobs/' + jobId + '/metrics', Object.assign({ shard }, stats));
-  }
   const per = stats.renderCount ? Math.round(stats.renderMs / stats.renderCount) : 0;
-  const line = 'Shard ' + shard + ' done in ' + total + ' ms. Render ' + stats.renderCount + ' slips in ' + stats.renderMs + ' ms (' + per + ' ms/slip). Upload ' + stats.uploadCount + ' in ' + stats.uploadMs + ' ms. Email ' + stats.emailCount + ' in ' + stats.emailMs + ' ms. Deferred ' + stats.deferred + ', failed ' + stats.failed + '.';
+  const line = sawWork
+    ? 'Shard ' + shard + ' done in ' + total + ' ms. Render ' + stats.renderCount + ' slips in ' + stats.renderMs + ' ms (' + per + ' ms/slip). Upload ' + stats.uploadCount + ' in ' + stats.uploadMs + ' ms. Email ' + stats.emailCount + ' in ' + stats.emailMs + ' ms. Deferred ' + stats.deferred + ', failed ' + stats.failed + '.'
+    : 'Shard ' + shard + ' has no work.';
   console.log(line);
-  await api('/api/jobs/' + jobId + '/logs', { shard, messages: [line] });
   try {
+    if (sawWork && (stats.renderCount || stats.uploadCount || stats.emailCount || stats.deferred || stats.failed)) {
+      await api('/api/jobs/' + jobId + '/metrics', Object.assign({ shard }, stats));
+    }
+    await api('/api/jobs/' + jobId + '/logs', { shard, messages: [line] });
     await api('/api/jobs/' + jobId + '/finish', {});
   } catch (err) {
-    if (!/not active/i.test(String(err && err.message))) throw err;
+    if (shardExitCode({ itemCount: sawWork ? 1 : 0, error: err && err.message }) !== 0) throw err;
   }
 }
 

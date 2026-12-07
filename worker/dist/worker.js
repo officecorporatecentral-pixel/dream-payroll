@@ -1398,6 +1398,30 @@ function attemptsExhausted(item, max = MAX_ITEM_ATTEMPTS) {
   if (!item || item.status !== "failed") return false;
   return Number(item.attempts) >= max;
 }
+function shouldQueueItem(row, { sendEmail } = {}) {
+  if (!row || !row.exists) return true;
+  if (row.status === "emailed" && !row.stale) return false;
+  if (!sendEmail && row.driveFileId) return false;
+  return true;
+}
+function planJobQueue(rows, { sendEmail } = {}) {
+  const queued = [];
+  const skipped = [];
+  for (const row of rows || []) {
+    if (shouldQueueItem(row, { sendEmail })) queued.push(row);
+    else skipped.push(row);
+  }
+  const dispatch = queued.length > 0;
+  let message = "";
+  if (!dispatch) {
+    message = sendEmail ? "Nothing to do \u2014 slips were already emailed." : "Nothing to upload \u2014 every slip in this run already has a Drive file.";
+  }
+  return { queued, skipped, dispatch, message };
+}
+function jobItemsAuth({ hasSession, jobTokenActive }) {
+  if (hasSession || jobTokenActive) return { ok: true };
+  return { ok: false, status: 401, message: "Sign in or provide the job token." };
+}
 
 // engine/csv.js
 function parseCsv(text) {
@@ -1629,6 +1653,9 @@ async function ensureJobSchema(db) {
   if (!names.has("finished_at")) {
     await db.prepare("ALTER TABLE jobs ADD COLUMN finished_at TEXT NOT NULL DEFAULT ''").run();
   }
+  if (!names.has("folder_id")) {
+    await db.prepare("ALTER TABLE jobs ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''").run();
+  }
   jobSchemaReady = true;
 }
 async function setting(db, key, dflt = "") {
@@ -1685,6 +1712,15 @@ async function logout(request, env) {
   const token = cookies(request).dp_session || "";
   if (token) await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sessionHash(token, env)).run();
   return json({ ok: true }, 200, { "set-cookie": sessionCookie("", 0, secureRequest(request)) });
+}
+async function sessionPresent(request, env) {
+  try {
+    await requireSession(request, env);
+    return true;
+  } catch (err) {
+    if (err.status === 401) return false;
+    throw err;
+  }
 }
 async function requireSession(request, env) {
   const token = cookies(request).dp_session || "";
@@ -2090,8 +2126,27 @@ async function handle(request, env) {
   if (method === "GET" && path === "/api/health") return json({ ok: true, service: "dream-payroll" });
   if (method === "POST" && path === "/api/login") return login(request, env);
   if (method === "POST" && path === "/api/logout") return logout(request, env);
+  const itemsGet = path.match(/^\/api\/jobs\/([^/]+)\/items$/);
+  if (itemsGet && method === "GET") {
+    const id = decodeURIComponent(itemsGet[1]);
+    const hasSession = await sessionPresent(request, env);
+    let jobTokenActive = false;
+    if (!hasSession) {
+      try {
+        await requireJob(request, env, id);
+        jobTokenActive = true;
+      } catch (err) {
+        if (err.status !== 401) throw err;
+      }
+    }
+    const auth = jobItemsAuth({ hasSession, jobTokenActive });
+    if (!auth.ok) throw bad(auth.status, auth.message);
+    return jobItemsPage(env.DB, id, url);
+  }
   const jobMatch = path.match(/^\/api\/jobs\/([^/]+)\/(shard|items|reserve-emails|release-emails|relay|metrics|logs|finish)$/);
-  if (jobMatch) return jobRoute(request, env, decodeURIComponent(jobMatch[1]), jobMatch[2]);
+  if (jobMatch && !(jobMatch[2] === "items" && method === "GET")) {
+    return jobRoute(request, env, decodeURIComponent(jobMatch[1]), jobMatch[2]);
+  }
   await requireSession(request, env);
   const db = env.DB;
   if (method === "GET" && path === "/api/me") {
@@ -2977,6 +3032,19 @@ async function saveEmailSettings(db, b) {
   }
   return json({ ok: true, mode: await setting(db, "EMAIL_MODE", "test"), cap: Number(await setting(db, "TEST_EMAIL_CAP", "100")) });
 }
+async function ensureMonthFolder(env, folderPath) {
+  try {
+    const res = await fetch(env.RELAY_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ secret: env.RELAY_SECRET, action: "ensureFolder", folderPath })
+    });
+    const data = await res.json().catch(() => ({}));
+    return data && data.ok && data.folderId ? String(data.folderId) : "";
+  } catch (err) {
+    return "";
+  }
+}
 async function createJob(request, env, runId2, b) {
   const db = env.DB;
   await ensureJobSchema(db);
@@ -3018,29 +3086,56 @@ async function createJob(request, env, runId2, b) {
   existing.results.forEach((r) => {
     have[r.employee_id] = r;
   });
-  const stmts = [];
-  let queued = 0;
-  for (const id of ids) {
+  const planned = ids.map((id) => {
     const prev = have[id];
-    const stale = prev && prev.status === "emailed" && run.finalized_at && prev.emailed_at && prev.emailed_at < run.finalized_at;
-    if (prev && prev.status === "emailed" && !stale) continue;
-    if (!prev) {
+    const stale = !!(prev && prev.status === "emailed" && run.finalized_at && prev.emailed_at && prev.emailed_at < run.finalized_at);
+    return {
+      id,
+      exists: !!prev,
+      status: prev ? prev.status : "",
+      driveFileId: prev ? prev.drive_file_id || "" : "",
+      stale,
+      prev
+    };
+  });
+  const plan = planJobQueue(planned, { sendEmail });
+  const stmts = [];
+  for (const row of plan.queued) {
+    if (!row.exists) {
       stmts.push(db.prepare(`INSERT INTO job_items (job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at)
-        VALUES (?, ?, ?, 'payslip', 'pending', 0, '', '', ?, ?)`).bind(jobId, runId2, id, ts, ts));
-      queued++;
+        VALUES (?, ?, ?, 'payslip', 'pending', 0, '', '', ?, ?)`).bind(jobId, runId2, row.id, ts, ts));
     } else {
-      const status = stale ? "pending" : prev.status === "failed" ? "pending" : prev.status;
-      const drive = stale ? "" : prev.drive_file_id || "";
+      const status = row.stale ? "pending" : row.status === "failed" ? "pending" : row.status;
+      const drive = row.stale ? "" : row.driveFileId;
       stmts.push(db.prepare(`UPDATE job_items SET job_id = ?, status = ?, drive_file_id = ?, updated_at = ?, last_error = ''
-        WHERE run_id = ? AND employee_id = ? AND kind = 'payslip'`).bind(jobId, status === "emailed" ? "pending" : status, drive, ts, runId2, id));
-      queued++;
+        WHERE run_id = ? AND employee_id = ? AND kind = 'payslip'`).bind(jobId, status === "emailed" ? "pending" : status, drive, ts, runId2, row.id));
     }
   }
   for (let i = 0; i < stmts.length; i += 40) await db.batch(stmts.slice(i, i + 40));
+  const queued = plan.queued.length;
+  if (!queued) {
+    await db.prepare(`UPDATE jobs SET status = 'done', token_hash = '', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
+    return json({
+      ok: true,
+      jobId,
+      queued: 0,
+      shards,
+      dispatched: false,
+      dispatchError: "",
+      message: plan.message
+    });
+  }
+  let folderId = "";
+  if (env.RELAY_URL && env.RELAY_SECRET) {
+    folderId = await ensureMonthFolder(env, folderPathFor(runId2, run.period));
+    if (folderId) {
+      await db.prepare("UPDATE jobs SET folder_id = ? WHERE job_id = ?").bind(folderId, jobId).run();
+    }
+  }
   const dispatch = b.dispatch !== false;
   let dispatched = false;
   let dispatchError = "";
-  if (dispatch && env.GH_TOKEN && queued) {
+  if (dispatch && env.GH_TOKEN) {
     const workerUrl = new URL(request.url).origin;
     const gh = await fetch("https://api.github.com/repos/" + GH_REPO + "/actions/workflows/payslips.yml/dispatches", {
       method: "POST",
@@ -3070,7 +3165,8 @@ async function createJob(request, env, runId2, b) {
     shards,
     dispatched,
     dispatchError,
-    message: queued ? "Job " + jobId + " queued for " + queued + " employee(s)." : "Nothing to do \u2014 slips were already emailed."
+    message: "Job " + jobId + " queued for " + queued + " employee(s).",
+    folderId
   };
   if (!dispatched) payload.runnerToken = token;
   return json(payload);
@@ -3237,7 +3333,7 @@ async function shard(env, job, url) {
   const mine = rows.results.filter((r) => shardOf(r.employee_id, shards) === shardNo && !attemptsExhausted(r));
   const sendEmail = !!job.send_email;
   const actionable = mine.filter((r) => {
-    if (!sendEmail && (r.status === "uploaded" || r.status === "email_deferred")) return false;
+    if (!sendEmail && (r.drive_file_id || r.status === "uploaded" || r.status === "email_deferred")) return false;
     return true;
   }).slice(0, limit);
   if (!actionable.length) return json({ ok: true, items: [], done: true, shard: shardNo, shards });
@@ -3285,6 +3381,7 @@ async function shard(env, job, url) {
       driveFileId: item.drive_file_id || "",
       action: !sendEmail ? "upload" : hasFile ? "email" : "full",
       fileName: line ? payslipFileName(line.employee_id, line.name, run.run_id) : "",
+      folderId: job.folder_id || "",
       folderPath: folderPathFor(run.run_id, run.period),
       emailTo,
       sendEmail,
@@ -3299,6 +3396,7 @@ async function shard(env, job, url) {
     shards,
     emailMode: mode,
     period: run.period,
+    folderId: job.folder_id || "",
     runId: run.run_id,
     sendEmail,
     items

@@ -10,7 +10,8 @@ const secret = process.env.RELAY_SECRET || 'test-relay-secret';
 const port = Number(process.env.PORT || 8799);
 let quota = Number(process.env.MOCK_QUOTA || 100000);
 const files = new Map();
-const stats = { uploads: 0, uploadHits: 0, emails: 0 };
+const folders = new Map();
+const stats = { uploads: 0, uploadHits: 0, emails: 0, folders: 0 };
 
 function safeEqual(a, b) {
   const aa = String(a);
@@ -24,9 +25,18 @@ function safeEqual(a, b) {
 function handle(body) {
   if (!safeEqual(body.secret || '', secret)) return { status: 401, body: { ok: false, error: 'unauthorized' } };
   if (body.action === 'ping') return { status: 200, body: { ok: true, quota, stats } };
+  if (body.action === 'ensureFolder') {
+    const path = String(body.folderPath || '');
+    if (!path) return { status: 400, body: { ok: false, error: 'folderPath is required' } };
+    if (!folders.has(path)) {
+      folders.set(path, 'folder_' + folders.size);
+      stats.folders++;
+    }
+    return { status: 200, body: { ok: true, folderId: folders.get(path), folderPath: path } };
+  }
   if (body.action === 'upload') {
     const results = (body.items || []).map((item) => {
-      const key = String(item.folderPath || '') + '/' + String(item.name || '');
+      const key = String(item.folderId || item.folderPath || '') + '/' + String(item.name || '');
       if (!item.name || !item.base64) return { name: item.name || '', error: 'name and base64 are required' };
       if (files.has(key)) {
         stats.uploadHits++;
