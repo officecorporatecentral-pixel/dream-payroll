@@ -48,9 +48,49 @@ export function shouldStopAfterPage(outcomes) {
 }
 
 /**
- * Every reserved test-mode send that did not go out gives the slot back.
- * That includes a hard failure, not only a quota deferral.
+ * Whether an existing slip row should be handed to a new job.
+ * An upload-only job does not touch a row that already has a Drive file.
+ * A row that was already emailed stays put unless the month was finalized again.
  */
+export function shouldQueueItem(row, { sendEmail } = {}) {
+  if (!row || !row.exists) return true;
+  if (row.status === 'emailed' && !row.stale) return false;
+  if (!sendEmail && row.driveFileId) return false;
+  return true;
+}
+
+export function planJobQueue(rows, { sendEmail } = {}) {
+  const queued = [];
+  const skipped = [];
+  for (const row of rows || []) {
+    if (shouldQueueItem(row, { sendEmail })) queued.push(row);
+    else skipped.push(row);
+  }
+  const dispatch = queued.length > 0;
+  let message = '';
+  if (!dispatch) {
+    message = sendEmail
+      ? 'Nothing to do — slips were already emailed.'
+      : 'Nothing to upload — every slip in this run already has a Drive file.';
+  }
+  return { queued, skipped, dispatch, message };
+}
+
+/** A shard with an empty work page is success, not a failed Actions job. */
+export function shardExitCode({ itemCount, error }) {
+  if (!itemCount) return 0;
+  if (error && /not active/i.test(String(error))) return 0;
+  if (error) return 1;
+  return 0;
+}
+
+/** Admin session or a live job token. Either one may read job items. */
+export function jobItemsAuth({ hasSession, jobTokenActive }) {
+  if (hasSession || jobTokenActive) return { ok: true };
+  return { ok: false, status: 401, message: 'Sign in or provide the job token.' };
+}
+
+/** A failed or deferred send gives its reserved test-cap slot back. */
 export function capReleaseCount(results) {
   let deferred = 0;
   let failed = 0;

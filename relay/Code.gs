@@ -25,6 +25,7 @@ function doPost(e) {
       return json_({ ok: false, error: 'unauthorized' });
     }
     if (body.action === 'ping') return json_({ ok: true, quota: MailApp.getRemainingDailyQuota() });
+    if (body.action === 'ensureFolder') return json_(ensureFolder_(body.folderPath, cfg.root));
     if (body.action === 'upload') return json_(upload_(body.items || [], cfg.root));
     if (body.action === 'email') return json_(email_(body.items || [], cfg.allowed));
     return json_({ ok: false, error: 'unknown action' });
@@ -76,7 +77,8 @@ function constantTimeEqual_(a, b) {
   return diff === 0 && b.length > 0;
 }
 
-function folderAt_(root, path) {
+/** Find or create each path segment. Caller must already hold the script lock. */
+function folderByPath_(root, path) {
   var cur = root;
   var parts = String(path || '').split('/');
   for (var i = 0; i < parts.length; i++) {
@@ -88,9 +90,45 @@ function folderAt_(root, path) {
   return cur;
 }
 
+function withFolderLock_(fn) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** One folder for the month, created once. The lock stops parallel shards making duplicates. */
+function ensureFolder_(path, rootId) {
+  if (!rootId) return { ok: false, error: 'ROOT_FOLDER_ID is not set' };
+  if (!path) return { ok: false, error: 'folderPath is required' };
+  var folderId = withFolderLock_(function () {
+    var root = DriveApp.getFolderById(rootId);
+    return folderByPath_(root, path).getId();
+  });
+  return { ok: true, folderId: folderId, folderPath: path };
+}
+
 function upload_(items, rootId) {
   if (!rootId) return { ok: false, error: 'ROOT_FOLDER_ID is not set' };
-  var root = DriveApp.getFolderById(rootId);
+  var folderIds = {};
+  var needsPath = false;
+  for (var n = 0; n < items.length; n++) {
+    var probe = items[n] || {};
+    if (!probe.folderId && probe.folderPath) needsPath = true;
+  }
+  if (needsPath) {
+    withFolderLock_(function () {
+      var root = DriveApp.getFolderById(rootId);
+      for (var p = 0; p < items.length; p++) {
+        var pending = items[p] || {};
+        if (pending.folderId || !pending.folderPath || folderIds[pending.folderPath]) continue;
+        folderIds[pending.folderPath] = folderByPath_(root, pending.folderPath).getId();
+      }
+    });
+  }
   var results = [];
   for (var i = 0; i < items.length; i++) {
     try {
@@ -99,7 +137,12 @@ function upload_(items, rootId) {
         results.push({ name: item.name || '', error: 'name and base64 are required' });
         continue;
       }
-      var folder = folderAt_(root, item.folderPath);
+      var folderId = item.folderId || folderIds[item.folderPath] || '';
+      if (!folderId) {
+        results.push({ name: item.name, error: 'folder is missing' });
+        continue;
+      }
+      var folder = DriveApp.getFolderById(folderId);
       var existing = folder.getFilesByName(item.name);
       if (existing.hasNext()) {
         results.push({ name: item.name, fileId: existing.next().getId(), existed: true });

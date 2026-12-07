@@ -76,7 +76,8 @@ Nothing in this repo is a live password, token, or folder id.
 `doPost` checks the secret in constant time. Actions:
 
 - `ping` — returns `MailApp.getRemainingDailyQuota()`.
-- `upload` — batch of `{ name, folderPath, base64 }`. Creates folders under the root. If a file with that name already exists in the folder, the existing file id is returned and nothing new is written.
+- `ensureFolder` — `{ folderPath }` finds or creates the month folder under the root and returns its id. The Worker calls this once before it dispatches a job. Folder create takes a short script lock so parallel shards cannot make a second folder with the same name.
+- `upload` — batch of `{ name, folderId or folderPath, base64 }`. A `folderId` is used as-is. A path is resolved under the same lock. If a file with that name already exists in the folder, the existing file id is returned.
 - `email` — batch via `MailApp`. When the daily quota is 0, remaining items come back `deferred`.
 
 A consumer Gmail account can send on the order of **100 recipients a day**. The runner stops when the quota is exhausted and marks the rest `email_deferred`. Run **Retry** the next day and it continues from Drive file ids already stored; it does not upload or email those slips again. Production volume of 500 emails a day needs Google Workspace or Gmail API OAuth. This relay cannot do that on a free Gmail account.
@@ -102,6 +103,8 @@ Items are unique on `(run_id, employee_id, kind)`.
 | `pending`, `failed`, `pdf_done` without a Drive id | Render and upload again. Upload is idempotent by file name. |
 | `uploaded`, `email_deferred`, or any row that already has a Drive file id | Send the email only. The PDF is not uploaded again. |
 | `emailed` | Left alone. A new finalization (the month was reopened and finalized again) clears that item so the slip can be reissued. |
+
+A second Drive-only job does not queue slips that already have a Drive file. If nothing is left to do, the Worker does not dispatch Actions and says so. A shard that is given no rows exits successfully.
 
 **Retry** on the progress page rotates the job token and dispatches the workflow again. If `GH_TOKEN` is missing, the API returns the runner token once so you can run a shard yourself:
 
