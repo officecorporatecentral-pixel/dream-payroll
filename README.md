@@ -10,7 +10,7 @@ Statutory rates in the seed data are placeholders (PF 12% / 12% on min(Basic, 15
 Browser  →  Worker (dream-payroll) + D1
                  │  creates a job, one item per employee
                  ▼
-            GitHub Actions  payslips.yml   (up to 10 shards)
+            GitHub Actions  payslips.yml   (up to 25 shards)
                  │  pdf-lib renders A4 slips
                  │  fetches relay URL + secret from the job API
                  ▼
@@ -89,7 +89,7 @@ A consumer Gmail account can send on the order of **100 recipients a day**. The 
 3. Payroll → pick the month (it stays put when you leave the screen) → **Generate**. The page calls compute in batches of 20. The toast gross is the sum of the lines, including miscellaneous earnings.
 4. Edit payable days, hold, and miscellaneous items. **Save & recalculate**. Payable days of 0 zeros earnings, fixed items, statutory amounts, and miscellaneous items, so a leftover recovery cannot create a negative net.
 5. **Finalize** (two confirmations). The grid still shows CTC and status.
-6. **Generate & email slips**. Choose send-email, an optional limit, and 1–10 shards. In test mode every recipient is replaced with `TEST_EMAIL`, and a D1 counter enforces `TEST_EMAIL_CAP` (default 100, lifetime).
+6. **Generate & email slips**. Choose send-email, an optional limit, and 1–25 shards. In test mode every recipient is replaced with `TEST_EMAIL`, and a D1 counter enforces `TEST_EMAIL_CAP` (default 100, lifetime).
 7. Open the progress page for live counts, per-employee status, logs, and a CSV export.
 
 Email mode stays **test** until an admin switches it to production and types `ENABLE PRODUCTION EMAIL`. Switching back requires `DISABLE PRODUCTION EMAIL`.
@@ -161,7 +161,7 @@ node scripts/e2e.js
 | Workers Free CPU | 10 ms per request | Payroll is chunked (20 employees). Lists are paginated. No PDF work in the Worker. Login is the heavy request (PBKDF2, 10,000 iterations). |
 | Workers requests | 100,000 / day | Slip rendering runs on GitHub Actions, not in the Worker. |
 | D1 Free | 5 million reads / day, 100,000 writes / day, 500 MB | Batched statements. One line plus its register rows per employee. |
-| GitHub Actions | 2,000 minutes / month on a public repo | pdf-lib, no browser. Matrix of up to 10 shards. |
+| GitHub Actions | 2,000 minutes / month on a public repo | pdf-lib, no browser. Matrix of up to 25 shards. Upload batches of about 40 files stay under the Apps Script 6-minute cap. |
 | Apps Script mail | about 100 recipients / day on consumer Gmail | Cap is checked, leftovers are `email_deferred`, retry resumes. |
 | Drive | consumer storage quota | PDFs live in the owner's Drive, not in D1. |
 

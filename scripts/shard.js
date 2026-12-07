@@ -12,6 +12,9 @@ const jobId = process.env.JOB_ID;
 const token = process.env.JOB_TOKEN || '';
 const shard = Number(process.env.SHARD || 0);
 const shards = Number(process.env.SHARDS || 1);
+// 40 PDFs per doPost is well under Apps Script's 6-minute cap (~1–2 s each).
+const uploadBatch = Math.max(1, Math.min(50, Number(process.env.UPLOAD_BATCH || 40) || 40));
+const pageSize = String(Math.max(uploadBatch, 25));
 
 if (!base || !jobId || !token) {
   console.error('WORKER_URL, JOB_ID and JOB_TOKEN are required.');
@@ -66,7 +69,7 @@ async function main() {
   let skipDeferred = false;
   let sawWork = false;
   for (;;) {
-    const page = await api('/api/jobs/' + jobId + '/shard?shard=' + shard + '&shards=' + shards + '&limit=15&skipDeferred=' + (skipDeferred ? '1' : '0'));
+    const page = await api('/api/jobs/' + jobId + '/shard?shard=' + shard + '&shards=' + shards + '&limit=' + pageSize + '&skipDeferred=' + (skipDeferred ? '1' : '0'));
     if (!page.items || !page.items.length) break;
     sawWork = true;
     const outcomes = [];
@@ -88,7 +91,7 @@ async function main() {
 
     const toUpload = page.items.filter((item) => rendered.has(item.employeeId));
     const uploadStart = Date.now();
-    for (const group of chunks(toUpload, 20)) {
+    for (const group of chunks(toUpload, uploadBatch)) {
       if (!relayCfg.relayUrl || !relayCfg.relaySecret) {
         await api('/api/jobs/' + jobId + '/items', {
           items: group.map((item) => ({ employeeId: item.employeeId, status: 'failed', lastError: 'Relay is not configured.' })),

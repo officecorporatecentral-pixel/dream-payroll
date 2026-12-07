@@ -1379,7 +1379,7 @@ async function createJob(request, env, runId, b) {
     return json({ ok: false, message: 'Payslip files are made only from a finalized month. Finalize the month first.' }, 400);
   }
   const limit = b.limit === undefined || b.limit === null || b.limit === '' ? null : Math.max(1, Number(b.limit));
-  const shards = Math.max(1, Math.min(10, Number(b.shards) || 4));
+  const shards = Math.max(1, Math.min(25, Number(b.shards) || 4));
   const sendEmail = !!b.sendEmail;
   const lines = await db.prepare('SELECT employee_id FROM run_lines WHERE run_id = ? ORDER BY employee_id').bind(runId).all();
   let ids = lines.results.map((r) => r.employee_id);
@@ -1627,7 +1627,7 @@ async function shard(env, job, url) {
   const db = env.DB;
   const shardNo = Number(url.searchParams.get('shard') || 0);
   const shards = Math.max(1, Number(url.searchParams.get('shards') || job.shards || 1));
-  const limit = Math.max(1, Math.min(20, Number(url.searchParams.get('limit') || 15)));
+  const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 40)));
   const run = await getRun(db, job.run_id);
   const skipDeferred = url.searchParams.get('skipDeferred') === '1';
   const statuses = skipDeferred

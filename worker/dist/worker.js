@@ -3054,7 +3054,7 @@ async function createJob(request, env, runId2, b) {
     return json({ ok: false, message: "Payslip files are made only from a finalized month. Finalize the month first." }, 400);
   }
   const limit = b.limit === void 0 || b.limit === null || b.limit === "" ? null : Math.max(1, Number(b.limit));
-  const shards = Math.max(1, Math.min(10, Number(b.shards) || 4));
+  const shards = Math.max(1, Math.min(25, Number(b.shards) || 4));
   const sendEmail = !!b.sendEmail;
   const lines = await db.prepare("SELECT employee_id FROM run_lines WHERE run_id = ? ORDER BY employee_id").bind(runId2).all();
   let ids = lines.results.map((r) => r.employee_id);
@@ -3319,7 +3319,7 @@ async function shard(env, job, url) {
   const db = env.DB;
   const shardNo = Number(url.searchParams.get("shard") || 0);
   const shards = Math.max(1, Number(url.searchParams.get("shards") || job.shards || 1));
-  const limit = Math.max(1, Math.min(20, Number(url.searchParams.get("limit") || 15)));
+  const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") || 40)));
   const run = await getRun(db, job.run_id);
   const skipDeferred = url.searchParams.get("skipDeferred") === "1";
   const statuses = skipDeferred ? ["pending", "failed", "pdf_done", "uploaded"] : ["pending", "failed", "pdf_done", "uploaded", "email_deferred"];
@@ -4143,7 +4143,7 @@ async function jobForm(runId) {
   const send = el('input', { type:'checkbox' });
   const limit = input({ type:'number', placeholder:'blank = everyone' });
   const override = input({ placeholder:'ignored while email mode is test' });
-  const shards = input({ type:'number', value:'4', min:'1', max:'10' });
+  const shards = input({ type:'number', value:'4', min:'1', max:'25' });
   const box = el('div');
   const card = el('div', { class:'card' }, [
     el('h2', { text:'Generate and email slips' }),
@@ -4151,7 +4151,7 @@ async function jobForm(runId) {
     el('label', {}, [send, ' Send email']),
     field('Limit (optional)', limit),
     field('Recipient override (production only)', override),
-    field('Shards (1\u201310)', shards),
+    field('Shards (1\u201325)', shards),
     el('div', { class:'actions' }, [el('button', { class:'btn', type:'button', text:'Start job', onclick: async () => {
       const res = await api('/api/runs/' + runId + '/jobs', { method:'POST', body: JSON.stringify({
         sendEmail: send.checked, limit: limit.value ? Number(limit.value) : null,
