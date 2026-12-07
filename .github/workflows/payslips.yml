@@ -16,9 +16,14 @@ on:
         required: true
         type: string
       shards:
-        description: How many shards to run (1-10)
+        description: How many shards to run (1-25). Stay under Apps Script's ~30 concurrent executions.
         required: true
         default: "4"
+        type: string
+      upload_batch:
+        description: Files per relay upload call (default 40, well under the 6-minute Apps Script limit)
+        required: false
+        default: "40"
         type: string
 
 jobs:
@@ -27,12 +32,15 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 25
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     # matrix is not a legal named value on a job-level if. Each step skips itself
     # when this row is past the requested shard count.
     steps:
+      - name: Hide the job token
+        if: ${{ fromJSON(matrix.shard) < fromJSON(inputs.shards) }}
+        run: echo "::add-mask::${{ inputs.job_token }}"
       - name: Checkout
         if: ${{ fromJSON(matrix.shard) < fromJSON(inputs.shards) }}
         uses: actions/checkout@v4
@@ -42,12 +50,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: package-lock.json
       - name: Install
         if: ${{ fromJSON(matrix.shard) < fromJSON(inputs.shards) }}
-        run: npm ci
-      - name: Hide the job token
-        if: ${{ fromJSON(matrix.shard) < fromJSON(inputs.shards) }}
-        run: echo "::add-mask::${{ inputs.job_token }}"
+        run: npm ci --prefer-offline --no-audit --no-fund
       - name: Render, upload and email this shard
         if: ${{ fromJSON(matrix.shard) < fromJSON(inputs.shards) }}
         env:
@@ -56,5 +62,6 @@ jobs:
           JOB_TOKEN: ${{ inputs.job_token }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.shards }}
+          UPLOAD_BATCH: ${{ inputs.upload_batch }}
           GITHUB_ACTIONS: "true"
         run: node scripts/shard.js

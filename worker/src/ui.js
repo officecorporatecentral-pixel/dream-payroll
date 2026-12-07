@@ -648,7 +648,7 @@ async function jobForm(runId) {
   const send = el('input', { type:'checkbox' });
   const limit = input({ type:'number', placeholder:'blank = everyone' });
   const override = input({ placeholder:'ignored while email mode is test' });
-  const shards = input({ type:'number', value:'4', min:'1', max:'10' });
+  const shards = input({ type:'number', value:'4', min:'1', max:'25' });
   const box = el('div');
   const card = el('div', { class:'card' }, [
     el('h2', { text:'Generate and email slips' }),
@@ -656,7 +656,7 @@ async function jobForm(runId) {
     el('label', {}, [send, ' Send email']),
     field('Limit (optional)', limit),
     field('Recipient override (production only)', override),
-    field('Shards (1–10)', shards),
+    field('Shards (1–25)', shards),
     el('div', { class:'actions' }, [el('button', { class:'btn', type:'button', text:'Start job', onclick: async () => {
       const res = await api('/api/runs/' + runId + '/jobs', { method:'POST', body: JSON.stringify({
         sendEmail: send.checked, limit: limit.value ? Number(limit.value) : null,
