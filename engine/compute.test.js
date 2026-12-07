@@ -94,8 +94,11 @@ test('appendix E scenarios', () => {
   assert.equal(ded(t6, 'D2'), 0);
   assert.equal(er(t6, 'C2'), 0);
   assert.ok(t6.warnings.some((w) => /ESIC limit/.test(w)));
-  // Original engine: rounded heads + employer PF land one rupee under CTC. Kept on purpose.
+  // Original engine: rounded heads can land 1 or 2 rupees under the input CTC.
+  // The original warns only when the gap is greater than 2. Kept on purpose.
   assert.equal(t6.totals.ctc, 24999);
+  const both = computeStructureCore({ ctc: 22000, pfEligible: true, esicEligible: true }, cfg);
+  assert.equal(both.totals.grossEarnings + both.totals.employerCost, 21998);
 
   const t7 = prorateCore({ ctc: 40000, pfEligible: true, esicEligible: false }, cfg, 30, 30, 0);
   assert.deepEqual(earnMap(t7), { E1: 19100, E2: 7640, E3: 11460 });

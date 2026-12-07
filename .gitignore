@@ -6,3 +6,4 @@ worker/.dev.vars
 *.log
 .DS_Store
 coverage/
+relay/Config.gs

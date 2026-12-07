@@ -1,33 +1,65 @@
 /**
  * Dream Payroll relay.
  * Deploy as a web app: execute as me, access anyone.
- * Script properties: RELAY_SECRET, ROOT_FOLDER_ID.
+ *
+ * Config, first match wins:
+ *   1. Script Properties RELAY_SECRET, ROOT_FOLDER_ID, ALLOWED_RECIPIENTS
+ *   2. The RELAY_CONFIG object in Config.gs (copy Config.example.gs; that file stays out of git)
+ *
+ * ALLOWED_RECIPIENTS is an optional comma-separated list. When it is set, mail
+ * to any other address is rejected.
  *
  * A consumer Gmail account can send about 100 messages a day. When
  * MailApp.getRemainingDailyQuota() hits 0 this relay marks the rest deferred
  * so the runner can resume the next day. Five hundred messages a day needs
- * Google Workspace or Gmail API OAuth — Apps Script on a free Gmail account
- * cannot do that.
+ * Google Workspace or Gmail API OAuth.
+ *
+ * Run authorizeRelay once from the editor to grant Drive and Mail consent.
  */
 
 function doPost(e) {
   try {
     var body = JSON.parse((e.postData && e.postData.contents) || '{}');
-    var props = PropertiesService.getScriptProperties();
-    if (!constantTimeEqual_(body.secret, props.getProperty('RELAY_SECRET'))) {
+    var cfg = relayConfig_();
+    if (!constantTimeEqual_(body.secret, cfg.secret)) {
       return json_({ ok: false, error: 'unauthorized' });
     }
     if (body.action === 'ping') return json_({ ok: true, quota: MailApp.getRemainingDailyQuota() });
-    if (body.action === 'upload') return json_(upload_(body.items || [], props.getProperty('ROOT_FOLDER_ID')));
-    if (body.action === 'email') return json_(email_(body.items || []));
+    if (body.action === 'upload') return json_(upload_(body.items || [], cfg.root));
+    if (body.action === 'email') return json_(email_(body.items || [], cfg.allowed));
     return json_({ ok: false, error: 'unknown action' });
   } catch (err) {
     return json_({ ok: false, error: String(err && err.message || err) });
   }
 }
 
+/** First-time consent. Touches Drive and Mail so Apps Script shows the Allow screen. */
+function authorizeRelay() {
+  var cfg = relayConfig_();
+  DriveApp.getRootFolder();
+  if (cfg.root) DriveApp.getFolderById(cfg.root);
+  var quota = MailApp.getRemainingDailyQuota();
+  Logger.log('Relay authorized. Remaining daily quota: ' + quota);
+  return 'Authorized. Remaining daily quota: ' + quota;
+}
+
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function relayConfig_() {
+  var props = PropertiesService.getScriptProperties();
+  function pick(key) {
+    var fromProps = props.getProperty(key);
+    if (fromProps) return fromProps;
+    if (typeof RELAY_CONFIG !== 'undefined' && RELAY_CONFIG && RELAY_CONFIG[key]) return String(RELAY_CONFIG[key]);
+    return '';
+  }
+  return {
+    secret: pick('RELAY_SECRET'),
+    root: pick('ROOT_FOLDER_ID'),
+    allowed: pick('ALLOWED_RECIPIENTS')
+  };
 }
 
 /** Compare secrets without bailing out on the first different character. */
@@ -83,11 +115,26 @@ function upload_(items, rootId) {
   return { ok: true, results: results };
 }
 
-function email_(items) {
+function recipientAllowed_(to, list) {
+  var raw = String(list || '').trim();
+  if (!raw) return true;
+  var allowed = raw.split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+  if (!allowed.length) return true;
+  var addr = String(to || '').trim().toLowerCase();
+  var wrapped = addr.match(/<([^>]+)>/);
+  if (wrapped) addr = wrapped[1].trim();
+  return allowed.indexOf(addr) !== -1;
+}
+
+function email_(items, allowedList) {
   var quota = MailApp.getRemainingDailyQuota();
   var results = [];
   for (var i = 0; i < items.length; i++) {
     var item = items[i] || {};
+    if (!recipientAllowed_(item.to, allowedList)) {
+      results.push({ ok: false, error: 'recipient not allowed' });
+      continue;
+    }
     if (quota <= 0) {
       results.push({ ok: false, deferred: true, error: 'quota' });
       continue;

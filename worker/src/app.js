@@ -8,6 +8,7 @@ import {
   mastersForNew, nextHeadCode, normName, num, parsePaste, payslipFileName, periodLabel,
   reserveAllowance, runId, sessionMinutes, shardOf, sumYtd, fyFor, priorRunIds,
   validateConfig, validateEmployee, validatePaste, validateStructureRows,
+  MAX_ITEM_ATTEMPTS, attemptsExhausted, jobAccess, relaySecretAllowed, tokenExpiresAt,
 } from '../../engine/index.js';
 import { IMPORT_HEADERS, csvObjects, recordToEmployee } from '../../engine/csv.js';
 
@@ -99,6 +100,20 @@ async function pbkdf2Hex(password, saltHex) {
   );
   return bytesToHex(new Uint8Array(bits));
 }
+let jobSchemaReady = false;
+async function ensureJobSchema(db) {
+  if (jobSchemaReady) return;
+  const info = await db.prepare('PRAGMA table_info(jobs)').all();
+  const names = new Set((info.results || []).map((c) => c.name));
+  if (!names.has('token_expires_at')) {
+    await db.prepare("ALTER TABLE jobs ADD COLUMN token_expires_at TEXT NOT NULL DEFAULT ''").run();
+  }
+  if (!names.has('finished_at')) {
+    await db.prepare("ALTER TABLE jobs ADD COLUMN finished_at TEXT NOT NULL DEFAULT ''").run();
+  }
+  jobSchemaReady = true;
+}
+
 async function setting(db, key, dflt = '') {
   const row = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
   return row ? row.value : dflt;
@@ -504,7 +519,7 @@ export async function handle(request, env) {
   if (method === 'POST' && path === '/api/login') return login(request, env);
   if (method === 'POST' && path === '/api/logout') return logout(request, env);
 
-  const jobMatch = path.match(/^\/api\/jobs\/([^/]+)\/(shard|items|reserve-emails|release-emails|relay|metrics|logs)$/);
+  const jobMatch = path.match(/^\/api\/jobs\/([^/]+)\/(shard|items|reserve-emails|release-emails|relay|metrics|logs|finish)$/);
   if (jobMatch) return jobRoute(request, env, decodeURIComponent(jobMatch[1]), jobMatch[2]);
 
   await requireSession(request, env);
@@ -1309,6 +1324,7 @@ async function saveEmailSettings(db, b) {
 
 async function createJob(request, env, runId, b) {
   const db = env.DB;
+  await ensureJobSchema(db);
   const run = await getRun(db, runId);
   if (!run) return json({ ok: false, message: 'Run not found.' }, 404);
   if (run.status !== 'Finalized') {
@@ -1323,9 +1339,12 @@ async function createJob(request, env, runId, b) {
   const token = randomToken();
   const jobId = 'JOB-' + Date.now().toString(36) + '-' + token.slice(0, 8);
   const ts = nowIso();
-  await db.prepare(`INSERT INTO jobs (job_id, run_id, kind, status, token_hash, send_email, limit_n, test_override, shards, with_ytd, dispatch_error, created_at, updated_at)
-    VALUES (?, ?, 'payslip', 'queued', ?, ?, ?, ?, ?, ?, '', ?, ?)`).bind(
-    jobId, runId, await sha256(token), sendEmail ? 1 : 0, limit, String(b.testOverride || ''), shards, b.withYtd ? 1 : 0, ts, ts,
+  const expires = tokenExpiresAt(ts);
+  await db.prepare(`INSERT INTO jobs (
+      job_id, run_id, kind, status, token_hash, send_email, limit_n, test_override, shards, with_ytd,
+      dispatch_error, token_expires_at, finished_at, created_at, updated_at
+    ) VALUES (?, ?, 'payslip', 'running', ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?)`).bind(
+    jobId, runId, await sha256(token), sendEmail ? 1 : 0, limit, String(b.testOverride || ''), shards, b.withYtd ? 1 : 0, expires, ts, ts,
   ).run();
   const existing = await db.prepare(
     'SELECT employee_id, status, emailed_at, drive_file_id FROM job_items WHERE run_id = ? AND kind = \'payslip\'',
@@ -1458,11 +1477,15 @@ async function dispatchJob(request, env, job, token, shards) {
 
 async function retryJob(request, env, jobId) {
   const db = env.DB;
+  await ensureJobSchema(db);
   const job = await db.prepare('SELECT * FROM jobs WHERE job_id = ?').bind(jobId).first();
   if (!job) return json({ ok: false, message: 'Job not found.' }, 404);
   const token = randomToken();
-  await db.prepare('UPDATE jobs SET token_hash = ?, updated_at = ?, dispatch_error = \'\' WHERE job_id = ?')
-    .bind(await sha256(token), nowIso(), jobId).run();
+  const ts = nowIso();
+  await db.prepare(`UPDATE jobs SET token_hash = ?, status = 'running', token_expires_at = ?, finished_at = '', updated_at = ?, dispatch_error = '' WHERE job_id = ?`)
+    .bind(await sha256(token), tokenExpiresAt(ts), ts, jobId).run();
+  await db.prepare(`UPDATE job_items SET status = 'pending', attempts = 0, updated_at = ? WHERE job_id = ? AND status = 'failed'`)
+    .bind(ts, jobId).run();
   const err = await dispatchJob(request, env, job, token, job.shards);
   if (err) await db.prepare('UPDATE jobs SET dispatch_error = ? WHERE job_id = ?').bind(err, jobId).run();
   const payload = { ok: true, jobId, dispatched: !err, dispatchError: err || '', message: 'Retry dispatched for items that are not yet emailed.' };
@@ -1470,22 +1493,55 @@ async function retryJob(request, env, jobId) {
   return json(payload);
 }
 
-async function requireJob(request, env, jobId) {
+async function requireJob(request, env, jobId, opts = {}) {
+  await ensureJobSchema(env.DB);
   const header = request.headers.get('authorization') || '';
   const token = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
   if (!token) throw bad(401, 'Missing job token');
   const job = await env.DB.prepare('SELECT * FROM jobs WHERE job_id = ?').bind(jobId).first();
   if (!job) throw bad(404, 'Job not found');
-  if (!safeEqual(await sha256(token), job.token_hash)) throw bad(401, 'Bad job token');
+  const hashOk = !!job.token_hash && safeEqual(await sha256(token), job.token_hash);
+  if (!hashOk) throw bad(401, 'Job token is not active.');
+  const access = jobAccess({ ...job, token_hash: 'present' }, nowIso());
+  if (!access.ok && !(opts.allowFinished && access.reason === 'finished')) {
+    throw bad(401, 'Job token is not active.');
+  }
   return job;
 }
 
+async function openWorkCount(db, job) {
+  const send = !!job.send_email;
+  const sql = send
+    ? `SELECT COUNT(*) AS n FROM job_items WHERE job_id = ? AND (
+         status IN ('pending', 'pdf_done', 'uploaded', 'email_deferred')
+         OR (status = 'failed' AND attempts < ?)
+       )`
+    : `SELECT COUNT(*) AS n FROM job_items WHERE job_id = ? AND (
+         status IN ('pending', 'pdf_done')
+         OR (status = 'failed' AND attempts < ?)
+       )`;
+  const row = await db.prepare(sql).bind(job.job_id, MAX_ITEM_ATTEMPTS).first();
+  return Number(row?.n) || 0;
+}
+
+async function finishJob(db, job) {
+  if (job.status === 'done' || job.finished_at) return json({ ok: true, done: true });
+  const open = await openWorkCount(db, job);
+  if (open > 0) return json({ ok: true, done: false, open });
+  const ts = nowIso();
+  await db.prepare(`UPDATE jobs SET status = 'done', token_hash = '', finished_at = ?, updated_at = ? WHERE job_id = ?`)
+    .bind(ts, ts, job.job_id).run();
+  return json({ ok: true, done: true });
+}
+
 async function jobRoute(request, env, jobId, action) {
-  const job = await requireJob(request, env, jobId);
+  const job = await requireJob(request, env, jobId, { allowFinished: action === 'finish' });
   const db = env.DB;
   if (action === 'relay' && request.method === 'GET') {
+    if (!relaySecretAllowed(job, nowIso())) throw bad(403, 'Relay credentials are only available while the job is running.');
     return json({ ok: true, relayUrl: env.RELAY_URL || '', relaySecret: env.RELAY_SECRET || '' });
   }
+  if (action === 'finish' && request.method === 'POST') return finishJob(db, job);
   if (action === 'shard' && request.method === 'GET') return shard(env, job, new URL(request.url));
   if (action === 'items' && request.method === 'POST') return reportItems(db, job, await readBody(request));
   if (action === 'reserve-emails' && request.method === 'POST') return reserveEmails(env, job, await readBody(request));
@@ -1509,9 +1565,10 @@ async function shard(env, job, url) {
   const rows = await db.prepare(`
     SELECT employee_id, status, drive_file_id, attempts FROM job_items
     WHERE job_id = ? AND status IN (${ph})
+      AND NOT (status = 'failed' AND attempts >= ?)
     ORDER BY employee_id
-  `).bind(job.job_id, ...statuses).all();
-  const mine = rows.results.filter((r) => shardOf(r.employee_id, shards) === shardNo);
+  `).bind(job.job_id, ...statuses, MAX_ITEM_ATTEMPTS).all();
+  const mine = rows.results.filter((r) => shardOf(r.employee_id, shards) === shardNo && !attemptsExhausted(r));
   const sendEmail = !!job.send_email;
   const actionable = mine.filter((r) => {
     if (!sendEmail && (r.status === 'uploaded' || r.status === 'email_deferred')) return false;

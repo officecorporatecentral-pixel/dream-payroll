@@ -4,7 +4,7 @@
  * earnings and deductions, net pay in figures and in words.
  */
 import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
-import { formatMoney, maskAccount } from '../engine/util.js';
+import { formatDate, formatMoney, maskAccount } from '../engine/util.js';
 
 const NAVY = rgb(0.122, 0.227, 0.373);
 const RULE = rgb(0.45, 0.48, 0.52);
@@ -91,7 +91,7 @@ export async function renderPayslipPdf(slip) {
     ['Name', emp.name || ''],
     ['Designation', emp.designation || ''],
     ['Department', emp.department || ''],
-    ['Date of joining', emp.dateOfJoining || ''],
+    ['Date of joining', formatDate(emp.dateOfJoining || '')],
     ['Location', emp.location || ''],
   ];
   const rightPairs = [

@@ -3,7 +3,7 @@ import { computeStructureCore, prorateCore, slipLines } from './compute.js';
 import { applyExtras, applyZeroDays } from './extras.js';
 import { inclusionReason, joinWarning } from './eligibility.js';
 import {
-  amountInWords, formatMoney, maskAccount, num, periodLabel, slipTitle, sumField, sumGross,
+  amountInWords, formatDate, formatMoney, maskAccount, num, periodLabel, slipTitle, sumField, sumGross,
 } from './util.js';
 
 export function computeEmployeeMonth({
@@ -75,7 +75,7 @@ export function buildSlip(opts) {
       name: emp.name || '',
       designation: emp.designation || '',
       department: emp.department || '',
-      dateOfJoining: emp.dateOfJoining || emp.doj || '',
+      dateOfJoining: formatDate(emp.dateOfJoining || emp.doj || ''),
       location: emp.location || emp.workLocation || emp.work_location || '',
       pan: emp.pan || '',
       uan: emp.uan || '',

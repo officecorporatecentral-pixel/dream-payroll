@@ -200,6 +200,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   shards INTEGER NOT NULL DEFAULT 4,
   with_ytd INTEGER NOT NULL DEFAULT 0,
   dispatch_error TEXT NOT NULL DEFAULT '',
+  token_expires_at TEXT NOT NULL DEFAULT '',
+  finished_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
