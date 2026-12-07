@@ -1,4 +1,6 @@
 name: payslips
+# Optional fallback. The admin buttons render and email inside Cloudflare.
+# Dispatch this workflow only from "GitHub Actions fallback".
 
 on:
   workflow_dispatch:

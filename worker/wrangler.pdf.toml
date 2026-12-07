@@ -1,0 +1,6 @@
+name = "dream-payroll-pdf"
+main = "dist/pdf-worker.js"
+compatibility_date = "2024-12-01"
+
+# No D1, no cron, no secrets. One POST renders one payslip.
+# Deploy: npx wrangler deploy --config worker/wrangler.pdf.toml

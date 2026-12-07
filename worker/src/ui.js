@@ -561,6 +561,8 @@ async function openRun(runId, page=1) {
     table.append(tr);
   });
   const actions = [];
+  let slipPanel = null;
+  let sendBtn = null;
   if (run.status !== 'Finalized') {
     actions.push(el('button', { class:'btn', type:'button', text:'Save & recalculate', onclick: async () => {
       if (!edits.size) { toast('Nothing to save.'); return; }
@@ -580,7 +582,33 @@ async function openRun(runId, page=1) {
       try { const res = await api('/api/runs/' + runId + '/reopen', { method:'POST', body: JSON.stringify({ phrase }) }); toast(res.message); openRun(runId, page); }
       catch (e) { toast(e.message); }
     }}));
-    actions.push(el('button', { class:'btn', type:'button', text:'Generate & email slips', onclick: () => jobForm(runId) }));
+    slipPanel = el('div');
+    sendBtn = el('button', { class:'btn', type:'button', text:'Send by email', disabled:'disabled' });
+    sendBtn.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/runs/' + runId + '/emails', { method:'POST', body:'{}' });
+        toast(res.message);
+        pollPayslips(runId, slipPanel, sendBtn);
+      } catch (e) { toast(e.message); }
+    });
+    actions.push(el('button', { class:'btn', type:'button', text:'Generate payslips', onclick: async () => {
+      try {
+        const res = await api('/api/runs/' + runId + '/payslips', { method:'POST', body:'{}' });
+        toast(res.message);
+        pollPayslips(runId, slipPanel, sendBtn);
+      } catch (e) { toast(e.message); }
+    }}));
+    actions.push(sendBtn);
+    actions.push(el('button', { class:'btn secondary', type:'button', text:'Retry failed', onclick: async () => {
+      try {
+        const gen = await api('/api/runs/' + runId + '/payslips/retry', { method:'POST', body:'{}' });
+        toast(gen.message);
+        const mail = await api('/api/runs/' + runId + '/emails/retry', { method:'POST', body:'{}' }).catch((e) => ({ message: e.message }));
+        if (mail && mail.message && mail.message !== gen.message) toast(mail.message);
+        pollPayslips(runId, slipPanel, sendBtn);
+      } catch (e) { toast(e.message); }
+    }}));
+    actions.push(el('button', { class:'btn secondary', type:'button', text:'GitHub Actions fallback', onclick: () => jobForm(runId) }));
   }
   actions.push(el('button', { class:'btn secondary', type:'button', text:'Back to runs', onclick: () => { if (guardLeave()) { state.dirty=false; viewPayroll(); } } }));
   card.append(el('div', { class:'table-wrap' }, [el('p', { class:'hint', text:'Swipe sideways if a column is off the screen.' }), table]));
@@ -590,6 +618,10 @@ async function openRun(runId, page=1) {
     el('button', { class:'btn secondary', type:'button', text:'Next', onclick: () => { if (page * data.pageSize < data.total) openRun(runId, page+1); } }),
   ]));
   card.append(el('div', { class:'actions' }, actions));
+  if (slipPanel) {
+    card.append(slipPanel);
+    pollPayslips(runId, slipPanel, sendBtn);
+  }
   $('#main').replaceChildren(card);
 }
 
@@ -644,6 +676,28 @@ async function showSlip(runId, employeeId) {
   $('#main').replaceChildren(card);
 }
 
+let payslipPoll = 0;
+async function pollPayslips(runId, panel, sendBtn) {
+  clearTimeout(payslipPoll);
+  try {
+    const s = await api('/api/runs/' + encodeURIComponent(runId) + '/payslips');
+    const g = s.generate || {};
+    const em = s.email || {};
+    const kids = [
+      el('p', { text: (g.uploaded || 0) + ' of ' + (g.total || 0) + ' uploaded. Failed ' + (g.failed || 0) + '.' }),
+    ];
+    if (s.confirmed) kids.push(msgBox('ok', s.confirmed));
+    kids.push(el('p', { class:'hint', text: 'Email: queued ' + (em.queued || 0) + ', sent ' + (em.sent || 0) + ', failed ' + (em.failed || 0) + ', deferred ' + (em.deferred || 0) + '.' }));
+    panel.replaceChildren(...kids);
+    if (sendBtn) sendBtn.disabled = !s.canEmail;
+    const busy = (g.pending || 0) + (g.working || 0) + (em.queued || 0) > 0;
+    if (busy) payslipPoll = setTimeout(() => pollPayslips(runId, panel, sendBtn), 2000);
+    else if ((em.deferred || 0) > 0) payslipPoll = setTimeout(() => pollPayslips(runId, panel, sendBtn), 30000);
+  } catch (e) {
+    panel.replaceChildren(el('p', { class:'hint', text: e.message }));
+  }
+}
+
 async function jobForm(runId) {
   const send = el('input', { type:'checkbox' });
   const limit = input({ type:'number', placeholder:'blank = everyone' });
@@ -651,8 +705,8 @@ async function jobForm(runId) {
   const shards = input({ type:'number', value:'4', min:'1', max:'25' });
   const box = el('div');
   const card = el('div', { class:'card' }, [
-    el('h2', { text:'Generate and email slips' }),
-    el('p', { class:'hint', text:'PDFs are rendered by GitHub Actions, not by this Worker. In test mode every recipient is replaced and the lifetime cap still applies.' }),
+    el('h2', { text:'GitHub Actions fallback' }),
+    el('p', { class:'hint', text:'Optional. The Generate payslips and Send by email buttons run inside Cloudflare. Use this only if that pipeline is unavailable. In test mode every recipient is replaced and the lifetime cap still applies.' }),
     el('label', {}, [send, ' Send email']),
     field('Limit (optional)', limit),
     field('Recipient override (production only)', override),
@@ -660,7 +714,7 @@ async function jobForm(runId) {
     el('div', { class:'actions' }, [el('button', { class:'btn', type:'button', text:'Start job', onclick: async () => {
       const res = await api('/api/runs/' + runId + '/jobs', { method:'POST', body: JSON.stringify({
         sendEmail: send.checked, limit: limit.value ? Number(limit.value) : null,
-        testOverride: override.value, shards: Number(shards.value) || 4, dispatch: true,
+        testOverride: override.value, shards: Number(shards.value) || 4, dispatch: true, dispatcher: 'github',
       }) });
       toast(res.message);
       if (res.runnerToken) box.replaceChildren(msgBox('amber', 'Workflow was not started (' + (res.dispatchError || 'dispatch skipped') + '). Runner token (copy now): ' + res.runnerToken));
@@ -711,6 +765,7 @@ async function viewEmail() {
   [['test','Test'],['production','Production']].forEach(([v, t]) => { const o = el('option', { value:v, text:t }); if (v===s.mode) o.selected = true; mode.append(o); });
   const phrase = input({ placeholder: s.productionPhrase });
   const cap = input({ type:'number', value:String(s.cap) });
+  const daily = input({ type:'number', value:String(s.dailyLimit || 500), min:'1', max:'2000' });
   const mins = input({ type:'number', value:'60', min:'1' });
   const me = await api('/api/me');
   mins.value = String(me.sessionMinutes);
@@ -718,12 +773,12 @@ async function viewEmail() {
   card.append(el('h2', { text:'Email and session' }));
   card.append(el('p', { text:'Test inbox: ' + s.testEmail + '. Sent ' + s.sent + ' of cap ' + s.cap + '.' }));
   card.append(el('p', { class:'hint', text: s.note }));
-  card.append(field('Mode', mode), field('Confirmation phrase', phrase), field('Test email cap', cap), field('Session minutes (1 or more)', mins));
+  card.append(field('Mode', mode), field('Confirmation phrase', phrase), field('Test email cap (lifetime)', cap), field('Daily send limit', daily), field('Session minutes (1 or more)', mins));
   card.append(el('div', { class:'actions' }, [el('button', { class:'btn', type:'submit', text:'Save' })]));
   card.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
-      const res = await api('/api/settings/email', { method:'PUT', body: JSON.stringify({ mode: mode.value, phrase: phrase.value, cap: Number(cap.value), minutes: Number(mins.value) }) });
+      const res = await api('/api/settings/email', { method:'PUT', body: JSON.stringify({ mode: mode.value, phrase: phrase.value, cap: Number(cap.value), dailyLimit: Number(daily.value), minutes: Number(mins.value) }) });
       toast('Saved. Mode is ' + res.mode + '.');
       boot();
     } catch (e) { toast(e.message); }

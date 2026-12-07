@@ -37,11 +37,26 @@ function wrap(text, font, size, width) {
   return lines.length ? lines : [''];
 }
 
+let warmed = null;
+
+/** Load the standard fonts once per isolate so later slips skip the cold parse. */
+export function warmPayslipRenderer() {
+  if (!warmed) {
+    warmed = (async () => {
+      const doc = await PDFDocument.create();
+      await doc.embedFont(StandardFonts.Helvetica);
+      await doc.embedFont(StandardFonts.HelveticaBold);
+    })();
+  }
+  return warmed;
+}
+
 /**
  * @param {object} slip from buildSlip()
  * @returns {Promise<Uint8Array>}
  */
 export async function renderPayslipPdf(slip) {
+  await warmPayslipRenderer();
   const doc = await PDFDocument.create();
   const page = doc.addPage([PAGE_W, PAGE_H]);
   const font = await doc.embedFont(StandardFonts.Helvetica);

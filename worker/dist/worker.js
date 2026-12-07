@@ -1423,6 +1423,49 @@ function jobItemsAuth({ hasSession, jobTokenActive }) {
   return { ok: false, status: 401, message: "Sign in or provide the job token." };
 }
 
+// engine/pipeline.js
+var RELAY_CONCURRENCY = 22;
+var SLIPS_PER_INVOCATION = 1;
+function canStartEmail(generate) {
+  const g = generate || {};
+  return g.total > 0 && g.uploaded === g.total && !g.pending && !g.working && !g.failed;
+}
+function shouldQueuePdf(row) {
+  if (!row || !row.exists) return true;
+  if (row.driveFileId && (row.status === "uploaded" || row.status === "emailed")) return false;
+  if (row.status === "working") return false;
+  return true;
+}
+function shouldQueueEmail(row, generate) {
+  if (!canStartEmail(generate)) return false;
+  if (!row || !row.driveFileId) return false;
+  if (!row.exists) return true;
+  if (row.status === "emailed" || row.status === "sent") return false;
+  if (row.status === "pending" || row.status === "working") return false;
+  return row.status === "failed" || row.status === "email_deferred" || row.status === "deferred";
+}
+function emailRecipient({ mode, testEmail, employeeEmail }) {
+  if (mode === "production") return employeeEmail || "";
+  return testEmail || "";
+}
+function allowance(sent, limit, requested) {
+  const room = Math.max(0, Number(limit) - Number(sent || 0));
+  return Math.min(Math.max(0, Number(requested) || 0), room);
+}
+function isQuotaError(message) {
+  return /quota|rate|limit|too many|user-rate|429|daily/i.test(String(message || ""));
+}
+function nextUtcDay(nowIso3) {
+  const d = new Date(nowIso3);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)).toISOString();
+}
+function utcDay(nowIso3) {
+  const d = new Date(nowIso3);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toISOString().slice(0, 10);
+}
+
 // engine/csv.js
 function parseCsv(text) {
   const rows = [];
@@ -1545,15 +1588,614 @@ function recordToEmployee(rec) {
   };
 }
 
+// worker/src/pipeline.js
+var PUBLIC_ORIGIN = "https://dream-payroll.rdk-payroll.workers.dev";
+var TEST_EMAIL_DEFAULT = "office.corporatecentral@gmail.com";
+function nowIso() {
+  return (/* @__PURE__ */ new Date()).toISOString();
+}
+function bad(status, message) {
+  const e = new Error(message);
+  e.status = status;
+  return e;
+}
+async function sha256(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  let s = "";
+  for (const b of new Uint8Array(buf)) s += b.toString(16).padStart(2, "0");
+  return s;
+}
+function safeEqual(a, b) {
+  const aa = String(a);
+  const bb = String(b);
+  let d = aa.length ^ bb.length;
+  const n = Math.max(aa.length, bb.length);
+  for (let i = 0; i < n; i++) d |= (aa.charCodeAt(i) || 0) ^ (bb.charCodeAt(i) || 0);
+  return d === 0;
+}
+async function setting(db, key, dflt = "") {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
+  return row ? row.value : dflt;
+}
+var schemaReady = false;
+async function ensurePipelineSchema(db) {
+  if (schemaReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS pipeline_slots (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    inflight INTEGER NOT NULL DEFAULT 0
+  )`).run();
+  await db.prepare("INSERT OR IGNORE INTO pipeline_slots (id, inflight) VALUES (1, 0)").run();
+  await db.prepare(`CREATE TABLE IF NOT EXISTS email_daily (
+    day TEXT PRIMARY KEY,
+    sent INTEGER NOT NULL DEFAULT 0
+  )`).run();
+  await db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('EMAIL_DAILY_LIMIT', '500')").run();
+  const cols = await db.prepare("PRAGMA table_info(job_items)").all();
+  const names = new Set((cols.results || []).map((c) => c.name));
+  if (!names.has("deferred_until")) {
+    await db.prepare("ALTER TABLE job_items ADD COLUMN deferred_until TEXT NOT NULL DEFAULT ''").run();
+  }
+  const jobCols = await db.prepare("PRAGMA table_info(jobs)").all();
+  const jobNames = new Set((jobCols.results || []).map((c) => c.name));
+  if (!jobNames.has("worker_origin")) {
+    await db.prepare("ALTER TABLE jobs ADD COLUMN worker_origin TEXT NOT NULL DEFAULT ''").run();
+  }
+  if (!jobNames.has("folder_id")) {
+    await db.prepare("ALTER TABLE jobs ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''").run();
+  }
+  schemaReady = true;
+}
+async function pumpHeader(env, jobId) {
+  if (!env.SESSION_SECRET) throw bad(503, "SESSION_SECRET is not configured.");
+  return sha256("pump:" + jobId + ":" + env.SESSION_SECRET);
+}
+function originOf(request, env) {
+  if (request) return new URL(request.url).origin;
+  return env.WORKER_PUBLIC_URL || PUBLIC_ORIGIN;
+}
+async function acquire(db) {
+  const res = await db.prepare(
+    "UPDATE pipeline_slots SET inflight = inflight + 1 WHERE id = 1 AND inflight < ?"
+  ).bind(RELAY_CONCURRENCY).run();
+  return !!res.meta?.changes;
+}
+async function release(db) {
+  await db.prepare("UPDATE pipeline_slots SET inflight = MAX(0, inflight - 1) WHERE id = 1").run();
+}
+async function payslipStatus(db, runId2) {
+  await ensurePipelineSchema(db);
+  const lines = await db.prepare("SELECT COUNT(*) AS n FROM run_lines WHERE run_id = ?").bind(runId2).first();
+  const pdf = await db.prepare(`SELECT status, COUNT(*) AS n FROM job_items
+    WHERE run_id = ? AND kind = 'payslip' GROUP BY status`).bind(runId2).all();
+  const mail = await db.prepare(`SELECT status, COUNT(*) AS n FROM job_items
+    WHERE run_id = ? AND kind = 'email' GROUP BY status`).bind(runId2).all();
+  const files = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
+    WHERE run_id = ? AND kind = 'payslip' AND drive_file_id != ''`).bind(runId2).first();
+  const count = (rows, status) => {
+    const hit = (rows.results || []).find((r) => r.status === status);
+    return hit ? Number(hit.n) : 0;
+  };
+  const generate = {
+    total: Number(lines?.n) || 0,
+    uploaded: Number(files?.n) || 0,
+    pending: count(pdf, "pending"),
+    working: count(pdf, "working"),
+    failed: count(pdf, "failed")
+  };
+  const email = {
+    queued: count(mail, "pending") + count(mail, "working"),
+    sent: count(mail, "emailed"),
+    failed: count(mail, "failed"),
+    deferred: count(mail, "email_deferred")
+  };
+  return {
+    generate,
+    email,
+    canEmail: canStartEmail(generate),
+    message: generate.total ? generate.uploaded + " of " + generate.total + " uploaded" + (canStartEmail(generate) ? ". All " + generate.total + " payslips generated." : "") : "No employees in this month.",
+    confirmed: canStartEmail(generate) ? "All " + generate.total + " payslips generated" : ""
+  };
+}
+async function companyFor(db) {
+  const c = await db.prepare("SELECT * FROM company WHERE id = 1").first();
+  return {
+    name: c?.name || "",
+    address: c?.address || "",
+    phone: c?.phone || "",
+    email: c?.email || "",
+    pan: c?.pan || "",
+    tan: c?.tan || "",
+    gstin: c?.gstin || "",
+    pfCode: c?.pf_code || "",
+    esicCode: c?.esic_code || ""
+  };
+}
+async function ensureFolder(env, folderPath) {
+  if (!env.RELAY_URL || !env.RELAY_SECRET) return "";
+  try {
+    const res = await fetch(env.RELAY_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ secret: env.RELAY_SECRET, action: "ensureFolder", folderPath })
+    });
+    const data = await res.json().catch(() => ({}));
+    return data && data.ok && data.folderId ? String(data.folderId) : "";
+  } catch {
+    return "";
+  }
+}
+async function insertJob(db, { runId: runId2, kind, sendEmail, origin, folderId }) {
+  const ts = nowIso();
+  const jobId = "JOB-" + Date.now().toString(36) + "-" + Math.random().toString(16).slice(2, 10);
+  await db.prepare(`INSERT INTO jobs (
+    job_id, run_id, kind, status, token_hash, send_email, limit_n, test_override, shards, with_ytd,
+    dispatch_error, token_expires_at, finished_at, folder_id, worker_origin, created_at, updated_at
+  ) VALUES (?, ?, ?, 'running', '', ?, NULL, '', 0, 0, '', '', '', ?, ?, ?, ?)`).bind(
+    jobId,
+    runId2,
+    kind,
+    sendEmail ? 1 : 0,
+    folderId || "",
+    origin || "",
+    ts,
+    ts
+  ).run();
+  return jobId;
+}
+async function startGenerate(env, ctx, request, runId2) {
+  const db = env.DB;
+  await ensurePipelineSchema(db);
+  const run = await db.prepare("SELECT * FROM runs WHERE run_id = ?").bind(runId2).first();
+  if (!run) throw bad(404, "Run not found.");
+  if (run.status !== "Finalized") throw bad(400, "Payslips are made only from a finalized month.");
+  const lines = await db.prepare("SELECT employee_id FROM run_lines WHERE run_id = ? ORDER BY employee_id").bind(runId2).all();
+  const existing = await db.prepare(`SELECT employee_id, status, drive_file_id FROM job_items
+    WHERE run_id = ? AND kind = 'payslip'`).bind(runId2).all();
+  const have = {};
+  (existing.results || []).forEach((r) => {
+    have[r.employee_id] = r;
+  });
+  const folderPath = folderPathFor(runId2, run.period);
+  const folderId = await ensureFolder(env, folderPath);
+  const origin = originOf(request, env);
+  const jobId = await insertJob(db, { runId: runId2, kind: "payslip", sendEmail: false, origin, folderId });
+  const ts = nowIso();
+  const stmts = [];
+  let queued = 0;
+  for (const line of lines.results || []) {
+    const prev = have[line.employee_id];
+    const row = {
+      exists: !!prev,
+      status: prev ? prev.status : "",
+      driveFileId: prev ? prev.drive_file_id || "" : ""
+    };
+    if (!shouldQueuePdf(row)) continue;
+    queued++;
+    if (!prev) {
+      stmts.push(db.prepare(`INSERT INTO job_items (
+        job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
+      ) VALUES (?, ?, ?, 'payslip', 'pending', 0, '', '', ?, ?, '')`).bind(jobId, runId2, line.employee_id, ts, ts));
+    } else {
+      stmts.push(db.prepare(`UPDATE job_items SET job_id = ?, status = 'pending', attempts = 0, last_error = '', updated_at = ?
+        WHERE run_id = ? AND employee_id = ? AND kind = 'payslip'`).bind(jobId, ts, runId2, line.employee_id));
+    }
+  }
+  try {
+    for (let i = 0; i < stmts.length; i += 40) await db.batch(stmts.slice(i, i + 40));
+  } catch (err) {
+    if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
+  }
+  if (!queued) {
+    await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
+    const status2 = await payslipStatus(db, runId2);
+    return { ok: true, jobId, queued: 0, dispatched: false, status: status2, message: status2.confirmed || "Nothing to upload \u2014 every slip in this run already has a Drive file." };
+  }
+  const started = await kick(env, ctx, jobId, origin);
+  const status = await payslipStatus(db, runId2);
+  return { ok: true, jobId, queued, started, folderId, status, message: "Generating " + queued + " payslip" + (queued === 1 ? "" : "s") + " on Cloudflare." };
+}
+async function retryGenerate(env, ctx, request, runId2) {
+  const db = env.DB;
+  await ensurePipelineSchema(db);
+  const ts = nowIso();
+  await db.prepare(`UPDATE job_items SET status = 'pending', attempts = 0, updated_at = ?
+    WHERE run_id = ? AND kind = 'payslip' AND status = 'failed'`).bind(ts, runId2).run();
+  const job = await db.prepare(`SELECT job_id, worker_origin FROM jobs
+    WHERE run_id = ? AND kind = 'payslip' ORDER BY created_at DESC LIMIT 1`).bind(runId2).first();
+  if (!job) return startGenerate(env, ctx, request, runId2);
+  const origin = originOf(request, env) || job.worker_origin;
+  const started = await kick(env, ctx, job.job_id, origin);
+  return { ok: true, jobId: job.job_id, started, status: await payslipStatus(db, runId2), message: "Retrying failed payslips." };
+}
+async function startEmail(env, ctx, request, runId2) {
+  const db = env.DB;
+  await ensurePipelineSchema(db);
+  const status = await payslipStatus(db, runId2);
+  if (!canStartEmail(status.generate)) {
+    throw bad(400, "Send by email is available only after every payslip has been generated.");
+  }
+  const mode = await setting(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
+  const lines = await db.prepare("SELECT employee_id, email FROM run_lines WHERE run_id = ?").bind(runId2).all();
+  const pdfs = await db.prepare(`SELECT employee_id, drive_file_id, status FROM job_items
+    WHERE run_id = ? AND kind = 'payslip'`).bind(runId2).all();
+  const fileOf = {};
+  (pdfs.results || []).forEach((r) => {
+    if (r.drive_file_id) fileOf[r.employee_id] = r.drive_file_id;
+  });
+  const existing = await db.prepare(`SELECT employee_id, status, drive_file_id FROM job_items
+    WHERE run_id = ? AND kind = 'email'`).bind(runId2).all();
+  const have = {};
+  (existing.results || []).forEach((r) => {
+    have[r.employee_id] = r;
+  });
+  const origin = originOf(request, env);
+  const jobId = await insertJob(db, { runId: runId2, kind: "email", sendEmail: true, origin, folderId: "" });
+  const ts = nowIso();
+  const stmts = [];
+  let queued = 0;
+  for (const line of lines.results || []) {
+    const prev = have[line.employee_id];
+    const row = {
+      exists: !!prev,
+      status: prev ? prev.status : "",
+      driveFileId: fileOf[line.employee_id] || prev && prev.drive_file_id || ""
+    };
+    if (!shouldQueueEmail(row, status.generate)) continue;
+    if (mode === "production" && !line.email) continue;
+    queued++;
+    if (!prev) {
+      stmts.push(db.prepare(`INSERT INTO job_items (
+        job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
+      ) VALUES (?, ?, ?, 'email', 'pending', 0, '', ?, ?, ?, '')`).bind(jobId, runId2, line.employee_id, row.driveFileId, ts, ts));
+    } else {
+      stmts.push(db.prepare(`UPDATE job_items SET job_id = ?, status = 'pending', attempts = 0, last_error = '', drive_file_id = ?, updated_at = ?, deferred_until = ''
+        WHERE run_id = ? AND employee_id = ? AND kind = 'email'`).bind(jobId, row.driveFileId, ts, runId2, line.employee_id));
+    }
+  }
+  try {
+    for (let i = 0; i < stmts.length; i += 40) await db.batch(stmts.slice(i, i + 40));
+  } catch (err) {
+    if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
+  }
+  if (!queued) {
+    await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
+    return { ok: true, jobId, queued: 0, status: await payslipStatus(db, runId2), message: "Nothing to send \u2014 these slips were already emailed." };
+  }
+  const started = await kick(env, ctx, jobId, origin);
+  return {
+    ok: true,
+    jobId,
+    queued,
+    started,
+    mode,
+    message: mode === "production" ? "Queuing " + queued + " email" + (queued === 1 ? "" : "s") + "." : "Test mode: queuing " + queued + " email" + (queued === 1 ? "" : "s") + " to the test inbox."
+  };
+}
+async function retryEmail(env, ctx, request, runId2) {
+  const db = env.DB;
+  await ensurePipelineSchema(db);
+  const status = await payslipStatus(db, runId2);
+  if (!canStartEmail(status.generate)) throw bad(400, "Generation is not complete.");
+  const ts = nowIso();
+  await db.prepare(`UPDATE job_items SET status = 'pending', attempts = 0, updated_at = ?, deferred_until = ''
+    WHERE run_id = ? AND kind = 'email' AND status = 'failed'`).bind(ts, runId2).run();
+  const job = await db.prepare(`SELECT job_id FROM jobs WHERE run_id = ? AND kind = 'email' ORDER BY created_at DESC LIMIT 1`).bind(runId2).first();
+  if (!job) return startEmail(env, ctx, request, runId2);
+  const started = await kick(env, ctx, job.job_id, originOf(request, env));
+  return { ok: true, jobId: job.job_id, started, message: "Retrying failed emails." };
+}
+async function kick(env, ctx, jobId, origin) {
+  const db = env.DB;
+  const pending = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
+    WHERE job_id = ? AND status IN ('pending', 'failed') AND attempts < 3`).bind(jobId).first();
+  const slots = await db.prepare("SELECT inflight FROM pipeline_slots WHERE id = 1").first();
+  const room = Math.max(0, RELAY_CONCURRENCY - Number(slots?.inflight || 0));
+  const n = Math.min(Number(pending?.n) || 0, room);
+  if (!n || !ctx) return 0;
+  const token = await pumpHeader(env, jobId);
+  const url = origin.replace(/\/$/, "") + "/api/internal/pump";
+  ctx.waitUntil(Promise.all(Array.from({ length: n }, () => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-pump-token": token },
+    body: JSON.stringify({ jobId })
+  }).catch(() => {
+  }))));
+  return n;
+}
+async function claim(db, jobId) {
+  const ts = nowIso();
+  return db.prepare(`UPDATE job_items SET status = 'working', attempts = attempts + 1, updated_at = ?
+    WHERE id = (
+      SELECT id FROM job_items
+      WHERE job_id = ? AND status IN ('pending', 'failed') AND attempts < 3
+      ORDER BY employee_id LIMIT 1
+    ) RETURNING id, employee_id, run_id, kind, attempts, drive_file_id`).bind(ts, jobId).first();
+}
+async function countStatus(db, jobId, sql) {
+  const row = await db.prepare(sql).bind(jobId).first();
+  return Number(row?.n) || 0;
+}
+async function hasMore(db, jobId) {
+  return await countStatus(db, jobId, `SELECT COUNT(*) AS n FROM job_items
+    WHERE job_id = ? AND status IN ('pending', 'failed') AND attempts < 3`) > 0;
+}
+async function stillOpen(db, jobId) {
+  return await countStatus(db, jobId, `SELECT COUNT(*) AS n FROM job_items
+    WHERE job_id = ? AND (
+      status = 'working'
+      OR status = 'email_deferred'
+      OR (status IN ('pending', 'failed') AND attempts < 3)
+    )`) > 0;
+}
+async function mark(db, id, status, extra) {
+  const ts = nowIso();
+  await db.prepare(`UPDATE job_items SET status = ?, last_error = ?, drive_file_id = COALESCE(NULLIF(?, ''), drive_file_id),
+    deferred_until = ?, updated_at = ? WHERE id = ?`).bind(
+    status,
+    extra.error || "",
+    extra.driveFileId || "",
+    extra.deferredUntil || "",
+    ts,
+    id
+  ).run();
+}
+async function renderOne(env, job, item) {
+  const db = env.DB;
+  const run = await db.prepare("SELECT * FROM runs WHERE run_id = ?").bind(item.run_id).first();
+  const line = await db.prepare("SELECT * FROM run_lines WHERE run_id = ? AND employee_id = ?").bind(item.run_id, item.employee_id).first();
+  if (!line || !run) {
+    await mark(db, item.id, "failed", { error: "Employee is not in this month." });
+    return;
+  }
+  if (!env.PDF_RENDERER) {
+    await mark(db, item.id, "failed", { error: "PDF_RENDERER service binding is not configured." });
+    return;
+  }
+  const snap = JSON.parse(line.snapshot || "{}");
+  const company = await companyFor(db);
+  const slip2 = buildSlip({
+    period: run.period,
+    status: "Finalized",
+    company,
+    employee: {
+      employeeId: line.employee_id,
+      name: line.name,
+      designation: line.designation,
+      department: line.department,
+      dateOfJoining: line.doj,
+      workLocation: line.location,
+      pan: line.pan,
+      uan: line.uan,
+      esicIp: line.esic_ip || "",
+      bankName: line.bank_name,
+      accountNo: line.account_no
+    },
+    earnings: snap.earnings || [],
+    deductions: snap.deductions || [],
+    totals: snap.totals || {}
+  });
+  const rendered = await env.PDF_RENDERER.fetch("https://dream-payroll-pdf/render", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(slip2)
+  });
+  if (!rendered.ok) {
+    await mark(db, item.id, "failed", { error: "PDF renderer returned " + rendered.status });
+    return;
+  }
+  const bytes = new Uint8Array(await rendered.arrayBuffer());
+  let binary = "";
+  const chunk = 32768;
+  for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  const fileName = payslipFileName(line.employee_id, line.name, run.run_id);
+  const folderPath = folderPathFor(run.run_id, run.period);
+  if (!env.RELAY_URL || !env.RELAY_SECRET) {
+    await mark(db, item.id, "failed", { error: "Relay is not configured." });
+    return;
+  }
+  const up = await fetch(env.RELAY_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      secret: env.RELAY_SECRET,
+      action: "upload",
+      items: [{ name: fileName, folderId: job.folder_id || "", folderPath, base64: btoa(binary) }]
+    })
+  });
+  const data = await up.json().catch(() => ({}));
+  const result = (data.results || [])[0] || {};
+  if (result.fileId) {
+    await mark(db, item.id, "uploaded", { driveFileId: result.fileId });
+    return;
+  }
+  await mark(db, item.id, "failed", { error: result.error || "Upload failed" });
+}
+async function reserveTest(db) {
+  const cap = Number(await setting(db, "TEST_EMAIL_CAP", "100"));
+  const row = await db.prepare("SELECT test_sent FROM email_counter WHERE id = 1").first();
+  if (allowance(Number(row?.test_sent) || 0, cap, 1) < 1) return false;
+  const res = await db.prepare(
+    "UPDATE email_counter SET test_sent = test_sent + 1 WHERE id = 1 AND test_sent + 1 <= ?"
+  ).bind(cap).run();
+  return !!res.meta?.changes;
+}
+async function releaseTest(db) {
+  await db.prepare("UPDATE email_counter SET test_sent = MAX(0, test_sent - 1) WHERE id = 1").run();
+}
+async function reserveDaily(db, limit) {
+  const day = utcDay(nowIso());
+  await db.prepare("INSERT INTO email_daily (day, sent) VALUES (?, 0) ON CONFLICT(day) DO NOTHING").bind(day).run();
+  const res = await db.prepare("UPDATE email_daily SET sent = sent + 1 WHERE day = ? AND sent < ?").bind(day, limit).run();
+  return !!res.meta?.changes;
+}
+async function releaseDaily(db) {
+  const day = utcDay(nowIso());
+  await db.prepare("UPDATE email_daily SET sent = MAX(0, sent - 1) WHERE day = ?").bind(day).run();
+}
+async function sendOne(env, item) {
+  const db = env.DB;
+  const line = await db.prepare("SELECT * FROM run_lines WHERE run_id = ? AND employee_id = ?").bind(item.run_id, item.employee_id).first();
+  const run = await db.prepare("SELECT period, run_id FROM runs WHERE run_id = ?").bind(item.run_id).first();
+  const mode = await setting(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
+  const testEmail = env.TEST_EMAIL || TEST_EMAIL_DEFAULT;
+  const to = emailRecipient({ mode, testEmail, employeeEmail: line?.email || "" });
+  if (!to) {
+    await mark(db, item.id, "failed", { error: "No email address." });
+    return;
+  }
+  const dailyLimit = Number(await setting(db, "EMAIL_DAILY_LIMIT", "500")) || 500;
+  let tookTest = false;
+  let tookDaily = false;
+  if (mode !== "production") {
+    tookTest = await reserveTest(db);
+    if (!tookTest) {
+      await mark(db, item.id, "failed", { error: "Test email cap reached." });
+      return;
+    }
+  }
+  tookDaily = await reserveDaily(db, dailyLimit);
+  if (!tookDaily) {
+    if (tookTest) await releaseTest(db);
+    await db.prepare(`UPDATE job_items SET status = 'email_deferred', attempts = MAX(0, attempts - 1),
+      last_error = 'Daily send limit reached.', deferred_until = ?, updated_at = ? WHERE id = ?`).bind(
+      nextUtcDay(nowIso()),
+      nowIso(),
+      item.id
+    ).run();
+    return;
+  }
+  const fileName = payslipFileName(item.employee_id, line?.name || item.employee_id, item.run_id);
+  let data = {};
+  try {
+    const res = await fetch(env.RELAY_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        secret: env.RELAY_SECRET,
+        action: "sendFromDrive",
+        items: [{
+          to,
+          subject: "Salary slip " + (run?.period || "") + " \u2014 " + item.employee_id,
+          html: "<p>Salary slip for " + (run?.period || "") + " is attached.</p>",
+          driveFileId: item.drive_file_id,
+          filename: fileName
+        }]
+      })
+    });
+    data = await res.json().catch(() => ({}));
+  } catch (err) {
+    data = { results: [{ ok: false, error: String(err && err.message || err) }] };
+  }
+  const result = (data.results || [])[0] || { ok: false, error: "Email failed" };
+  if (result.ok) {
+    await mark(db, item.id, "emailed", { driveFileId: item.drive_file_id });
+    return;
+  }
+  if (tookTest) await releaseTest(db);
+  await releaseDaily(db);
+  if (result.deferred || isQuotaError(result.error)) {
+    await db.prepare(`UPDATE job_items SET status = 'email_deferred', attempts = MAX(0, attempts - 1),
+      last_error = ?, deferred_until = ?, updated_at = ? WHERE id = ?`).bind(
+      result.error || "Gmail quota",
+      nextUtcDay(nowIso()),
+      nowIso(),
+      item.id
+    ).run();
+    return;
+  }
+  await mark(db, item.id, "failed", { error: result.error || "Email failed", driveFileId: item.drive_file_id });
+}
+async function processItem(env, job, item) {
+  if (item.kind === "email") await sendOne(env, item);
+  else await renderOne(env, job, item);
+}
+async function pumpRequest(request, env, ctx) {
+  await ensurePipelineSchema(env.DB);
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    throw bad(400, "Invalid JSON");
+  }
+  const jobId = String(body.jobId || "");
+  const header = request.headers.get("x-pump-token") || "";
+  if (!jobId || !safeEqual(header, await pumpHeader(env, jobId))) throw bad(401, "Pump token is not valid.");
+  const job = await env.DB.prepare("SELECT * FROM jobs WHERE job_id = ?").bind(jobId).first();
+  if (!job) return Response.json({ ok: true, idle: true });
+  if (job.status === "done" && !await hasMore(env.DB, jobId)) return Response.json({ ok: true, idle: true });
+  const slot = await acquire(env.DB);
+  if (!slot) return Response.json({ ok: true, busy: true });
+  let more = false;
+  try {
+    for (let n = 0; n < SLIPS_PER_INVOCATION; n++) {
+      const item = await claim(env.DB, jobId);
+      if (!item) break;
+      try {
+        await processItem(env, job, item);
+      } catch (err) {
+        await mark(env.DB, item.id, "failed", { error: String(err && err.message || err).slice(0, 300) });
+      }
+    }
+    more = await hasMore(env.DB, jobId);
+    if (!await stillOpen(env.DB, jobId)) {
+      const ts = nowIso();
+      await env.DB.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ?
+        WHERE job_id = ? AND status != 'done'`).bind(ts, ts, jobId).run();
+    }
+  } finally {
+    await release(env.DB);
+  }
+  if (more && ctx) {
+    const origin = job.worker_origin || originOf(null, env);
+    const token = await pumpHeader(env, jobId);
+    ctx.waitUntil(fetch(origin.replace(/\/$/, "") + "/api/internal/pump", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-pump-token": token },
+      body: JSON.stringify({ jobId })
+    }).catch(() => {
+    }));
+  }
+  return Response.json({ ok: true, more });
+}
+async function resumePipelines(env, ctx) {
+  const db = env.DB;
+  await ensurePipelineSchema(db);
+  const cutoff = new Date(Date.now() - 12e4).toISOString();
+  const now = nowIso();
+  await db.prepare(`UPDATE job_items SET status = 'pending', updated_at = ?
+    WHERE status = 'working' AND updated_at < ? AND attempts < 3`).bind(now, cutoff).run();
+  await db.prepare(`UPDATE job_items SET status = 'failed', last_error = 'Timed out.', updated_at = ?
+    WHERE status = 'working' AND updated_at < ? AND attempts >= 3`).bind(now, cutoff).run();
+  await db.prepare(`UPDATE job_items SET status = 'pending', updated_at = ?
+    WHERE kind = 'email' AND status = 'email_deferred' AND deferred_until != '' AND deferred_until <= ?`).bind(now, now).run();
+  const due = await db.prepare(`SELECT DISTINCT job_id FROM job_items
+    WHERE status IN ('pending', 'failed') AND attempts < 3`).all();
+  for (const row of due.results || []) {
+    await db.prepare(`UPDATE jobs SET status = 'running', updated_at = ? WHERE job_id = ? AND status = 'done'`).bind(now, row.job_id).run();
+  }
+  await db.prepare(`UPDATE pipeline_slots SET inflight = (
+    SELECT COUNT(*) FROM job_items WHERE status = 'working' AND updated_at >= ?
+  ) WHERE id = 1`).bind(cutoff).run();
+  const jobs = await db.prepare(`SELECT DISTINCT j.job_id, j.worker_origin FROM jobs j
+    JOIN job_items i ON i.job_id = j.job_id
+    WHERE j.status = 'running' AND i.status IN ('pending', 'failed') AND i.attempts < 3`).all();
+  let started = 0;
+  for (const job of jobs.results || []) {
+    const origin = job.worker_origin || env.WORKER_PUBLIC_URL || PUBLIC_ORIGIN;
+    started += await kick(env, ctx, job.job_id, origin);
+  }
+  return { ok: true, started };
+}
+
 // worker/src/app.js
 var PBKDF2_ITERS = 1e4;
 var CHUNK = 20;
 var PRODUCE = "ENABLE PRODUCTION EMAIL";
 var DISABLE = "DISABLE PRODUCTION EMAIL";
-var TEST_EMAIL_DEFAULT = "office.corporatecentral@gmail.com";
+var TEST_EMAIL_DEFAULT2 = "office.corporatecentral@gmail.com";
 var GH_REPO = "officecorporatecentral-pixel/dream-payroll";
 var isolate = { marker: "", salt: "", hash: "" };
-function bad(status, message, extra) {
+function bad2(status, message, extra) {
   const e = new Error(message);
   e.status = status;
   e.extra = extra;
@@ -1562,7 +2204,7 @@ function bad(status, message, extra) {
 function json(data, status = 200, headers) {
   return Response.json(data, { status, headers });
 }
-function nowIso() {
+function nowIso2() {
   return (/* @__PURE__ */ new Date()).toISOString();
 }
 function monthPad(month, year) {
@@ -1593,10 +2235,10 @@ async function readBody(request) {
   try {
     return JSON.parse(text);
   } catch {
-    throw bad(400, "Invalid JSON");
+    throw bad2(400, "Invalid JSON");
   }
 }
-function safeEqual(a, b) {
+function safeEqual2(a, b) {
   const aa = String(a);
   const bb = String(b);
   let d = aa.length ^ bb.length;
@@ -1614,13 +2256,13 @@ function hexToBytes(hex) {
   for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
   return out;
 }
-async function sha256(text) {
+async function sha2562(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return bytesToHex(new Uint8Array(buf));
 }
 async function sessionHash(token, env) {
-  if (!env.SESSION_SECRET) throw bad(503, "SESSION_SECRET is not configured.");
-  return sha256(token + "." + env.SESSION_SECRET);
+  if (!env.SESSION_SECRET) throw bad2(503, "SESSION_SECRET is not configured.");
+  return sha2562(token + "." + env.SESSION_SECRET);
 }
 function randomToken() {
   const b = new Uint8Array(32);
@@ -1658,7 +2300,7 @@ async function ensureJobSchema(db) {
   }
   jobSchemaReady = true;
 }
-async function setting(db, key, dflt = "") {
+async function setting2(db, key, dflt = "") {
   const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
   return row ? row.value : dflt;
 }
@@ -1666,9 +2308,9 @@ async function putSetting(db, key, value) {
   await db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, String(value)).run();
 }
 async function expectedAdminHash(env) {
-  const marker = await sha256(env.ADMIN_PASSWORD || "");
+  const marker = await sha2562(env.ADMIN_PASSWORD || "");
   if (isolate.marker === marker && isolate.hash) return isolate;
-  let salt = await setting(env.DB, "admin_pw_salt", "");
+  let salt = await setting2(env.DB, "admin_pw_salt", "");
   if (!salt) {
     salt = randomToken();
     await putSetting(env.DB, "admin_pw_salt", salt);
@@ -1681,17 +2323,17 @@ async function expectedAdminHash(env) {
   return isolate;
 }
 async function login(request, env) {
-  if (!env.ADMIN_PASSWORD) throw bad(503, "ADMIN_PASSWORD is not configured.");
+  if (!env.ADMIN_PASSWORD) throw bad2(503, "ADMIN_PASSWORD is not configured.");
   const body = await readBody(request);
   const username = String(body.username || "").trim().toLowerCase();
   const password = String(body.password || "");
   const guard = await env.DB.prepare("SELECT fails, locked_until FROM login_guard WHERE id = 1").first();
-  if (guard && guard.locked_until && guard.locked_until > nowIso()) {
+  if (guard && guard.locked_until && guard.locked_until > nowIso2()) {
     return json({ ok: false, message: "Sign-in failed. Try again in a few minutes." }, 401);
   }
   const admin = await expectedAdminHash(env);
   const actual = await pbkdf2Hex(password, admin.salt);
-  const ok = username === "admin" && safeEqual(actual, admin.hash);
+  const ok = username === "admin" && safeEqual2(actual, admin.hash);
   if (!ok) {
     const fails = (guard ? Number(guard.fails) : 0) + 1;
     const locked = fails >= 5 ? new Date(Date.now() + 15 * 60 * 1e3).toISOString() : "";
@@ -1699,11 +2341,11 @@ async function login(request, env) {
     return json({ ok: false, message: "Sign-in failed." }, 401);
   }
   await env.DB.prepare("UPDATE login_guard SET fails = 0, locked_until = '' WHERE id = 1").run();
-  const mins = sessionMinutes(await setting(env.DB, "SESSION_TIMEOUT_MINUTES", "60"));
+  const mins = sessionMinutes(await setting2(env.DB, "SESSION_TIMEOUT_MINUTES", "60"));
   const token = randomToken();
   const exp = new Date(Date.now() + mins * 60 * 1e3).toISOString();
-  await env.DB.prepare("INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)").bind(await sessionHash(token, env), nowIso(), exp).run();
-  await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(nowIso()).run();
+  await env.DB.prepare("INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)").bind(await sessionHash(token, env), nowIso2(), exp).run();
+  await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(nowIso2()).run();
   return json({ ok: true, username: "admin", minutes: mins }, 200, {
     "set-cookie": sessionCookie(token, mins * 60, secureRequest(request))
   });
@@ -1724,11 +2366,11 @@ async function sessionPresent(request, env) {
 }
 async function requireSession(request, env) {
   const token = cookies(request).dp_session || "";
-  if (!token) throw bad(401, "Your session has ended. Sign in again.", { code: "SESSION_EXPIRED" });
+  if (!token) throw bad2(401, "Your session has ended. Sign in again.", { code: "SESSION_EXPIRED" });
   const row = await env.DB.prepare("SELECT expires_at FROM sessions WHERE token_hash = ?").bind(await sessionHash(token, env)).first();
-  if (!row || row.expires_at < nowIso()) {
+  if (!row || row.expires_at < nowIso2()) {
     if (row) await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sessionHash(token, env)).run();
-    throw bad(401, "Your session has ended. Sign in again.", { code: "SESSION_EXPIRED" });
+    throw bad2(401, "Your session has ended. Sign in again.", { code: "SESSION_EXPIRED" });
   }
   return true;
 }
@@ -1858,8 +2500,8 @@ async function allocateIds(db, n) {
     `UPDATE settings SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT) WHERE key = 'EMP_ID_LAST_NUMBER' RETURNING value`
   ).bind(n).first();
   const last = Number(row.value);
-  const prefix = await setting(db, "EMP_ID_PREFIX", "DRM");
-  const width = Number(await setting(db, "EMP_ID_PAD_WIDTH", "3")) || 3;
+  const prefix = await setting2(db, "EMP_ID_PREFIX", "DRM");
+  const width = Number(await setting2(db, "EMP_ID_PAD_WIDTH", "3")) || 3;
   const ids = [];
   for (let i = last - n + 1; i <= last; i++) ids.push(prefix + "-" + String(i).padStart(width, "0"));
   return ids;
@@ -2119,7 +2761,7 @@ async function computeRows(db, run, bundle, rows) {
     await persistLine(db, { ...run, byCode: bundle.byCode }, row, result, sc.code);
   }
 }
-async function handle(request, env) {
+async function handle(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
@@ -2140,9 +2782,10 @@ async function handle(request, env) {
       }
     }
     const auth = jobItemsAuth({ hasSession, jobTokenActive });
-    if (!auth.ok) throw bad(auth.status, auth.message);
+    if (!auth.ok) throw bad2(auth.status, auth.message);
     return jobItemsPage(env.DB, id, url);
   }
+  if (method === "POST" && path === "/api/internal/pump") return pumpRequest(request, env, ctx);
   const jobMatch = path.match(/^\/api\/jobs\/([^/]+)\/(shard|items|reserve-emails|release-emails|relay|metrics|logs|finish)$/);
   if (jobMatch && !(jobMatch[2] === "items" && method === "GET")) {
     return jobRoute(request, env, decodeURIComponent(jobMatch[1]), jobMatch[2]);
@@ -2151,8 +2794,8 @@ async function handle(request, env) {
   const db = env.DB;
   if (method === "GET" && path === "/api/me") {
     const company = await companyRow(db);
-    const mode = await setting(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
-    const cap = Number(await setting(db, "TEST_EMAIL_CAP", "100")) || 100;
+    const mode = await setting2(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
+    const cap = Number(await setting2(db, "TEST_EMAIL_CAP", "100")) || 100;
     const sent = Number((await db.prepare("SELECT test_sent FROM email_counter WHERE id = 1").first()).test_sent) || 0;
     return json({
       ok: true,
@@ -2161,7 +2804,7 @@ async function handle(request, env) {
       emailMode: mode,
       testEmailCap: cap,
       testEmailsSent: sent,
-      sessionMinutes: sessionMinutes(await setting(db, "SESSION_TIMEOUT_MINUTES", "60"))
+      sessionMinutes: sessionMinutes(await setting2(db, "SESSION_TIMEOUT_MINUTES", "60"))
     });
   }
   if (path === "/api/company" && method === "GET") return json({ ok: true, company: await companyRow(db) });
@@ -2220,6 +2863,15 @@ async function handle(request, env) {
   if (runPaste && method === "POST") {
     return paste(db, decodeURIComponent(runPaste[1]), runPaste[2], await readBody(request));
   }
+  const runPayslips = path.match(/^\/api\/runs\/([^/]+)\/payslips$/);
+  if (runPayslips && method === "GET") return json({ ok: true, ...await payslipStatus(db, decodeURIComponent(runPayslips[1])) });
+  if (runPayslips && method === "POST") return json(await startGenerate(env, ctx, request, decodeURIComponent(runPayslips[1])));
+  const runPayslipRetry = path.match(/^\/api\/runs\/([^/]+)\/payslips\/retry$/);
+  if (runPayslipRetry && method === "POST") return json(await retryGenerate(env, ctx, request, decodeURIComponent(runPayslipRetry[1])));
+  const runEmails = path.match(/^\/api\/runs\/([^/]+)\/emails$/);
+  if (runEmails && method === "POST") return json(await startEmail(env, ctx, request, decodeURIComponent(runEmails[1])));
+  const runEmailRetry = path.match(/^\/api\/runs\/([^/]+)\/emails\/retry$/);
+  if (runEmailRetry && method === "POST") return json(await retryEmail(env, ctx, request, decodeURIComponent(runEmailRetry[1])));
   const runJob = path.match(/^\/api\/runs\/([^/]+)\/jobs$/);
   if (runJob && method === "POST") return createJob(request, env, decodeURIComponent(runJob[1]), await readBody(request));
   const runOne = path.match(/^\/api\/runs\/([^/]+)$/);
@@ -2356,7 +3008,7 @@ async function saveStructure(db, b) {
     code = "CS" + String(n + 1).padStart(2, "0");
   } else if (!bundle.structures.some((s) => s.code === code)) errors.push("Structure " + code + " not found.");
   if (errors.length) return json({ ok: false, message: errors[0], errors, warnings: v.warnings }, 400);
-  const ts = nowIso();
+  const ts = nowIso2();
   await db.batch([
     db.prepare(`INSERT INTO structures (code, name, description, active, is_default) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(code) DO UPDATE SET name=excluded.name, description=excluded.description, active=excluded.active`).bind(code, name, String(b.description || "").slice(0, 200), active ? 1 : 0, code === bundle.defaultStructure ? 1 : 0),
@@ -2443,7 +3095,7 @@ async function employeeMeta(db, url) {
       ...s,
       label: s.active ? s.name : s.name + " (no longer in the list)"
     })),
-    defaultStructure: await setting(db, "PAY_DEFAULT_STRUCTURE", "STD")
+    defaultStructure: await setting2(db, "PAY_DEFAULT_STRUCTURE", "STD")
   });
 }
 async function listEmployees(db, url) {
@@ -2510,7 +3162,7 @@ async function createEmployee(db, b) {
   const v = await validateForSave(db, b, "");
   if (v.errors.length) return json({ ok: false, message: v.errors[0], errors: v.errors, warnings: v.warnings }, 400);
   const [id] = await allocateIds(db, 1);
-  const ts = nowIso();
+  const ts = nowIso2();
   await db.prepare(EMP_INSERT).bind(...empBinds(id, b, ts)).run();
   return json({ ok: true, employeeId: id, warnings: v.warnings, message: "Added " + id + "." });
 }
@@ -2520,7 +3172,7 @@ async function updateEmployee(db, id, b) {
   if (!prev) return json({ ok: false, message: "Employee not found." }, 404);
   const v = await validateForSave(db, b, id);
   if (v.errors.length) return json({ ok: false, message: v.errors[0], errors: v.errors, warnings: v.warnings }, 400);
-  const ts = nowIso();
+  const ts = nowIso2();
   await db.prepare(`UPDATE employees SET
     name=?, designation=?, department=?, work_location=?, leave_scheme=?, emp_status=?,
     date_of_joining=?, date_of_birth=?, date_of_confirmation=?, date_of_leaving=?, reason_for_leaving=?,
@@ -2595,7 +3247,7 @@ async function importApply(db, b) {
   }
   if (!pending.length) return json({ ok: true, inserted: 0, more: false, message: "Nothing to import." });
   const ids = await allocateIds(db, pending.length);
-  const ts = nowIso();
+  const ts = nowIso2();
   const stmts = pending.map((emp, i) => db.prepare(EMP_INSERT).bind(...empBinds(ids[i], emp, ts)));
   await db.batch(stmts);
   const more = parsed.records.some((r) => r._line > lastLine);
@@ -2613,10 +3265,10 @@ async function synthetic(db, b) {
   if (!count) return json({ ok: false, message: "count must be 1 to 25 per call." }, 400);
   const masters = await loadMasters(db);
   const departments = masters.filter((m) => m.kind === "DEPARTMENT" && m.active).map((m) => m.name);
-  const prefix = await setting(db, "EMP_ID_PREFIX", "DRM");
-  const pad = Number(await setting(db, "EMP_ID_PAD_WIDTH", "3")) || 3;
+  const prefix = await setting2(db, "EMP_ID_PREFIX", "DRM");
+  const pad = Number(await setting2(db, "EMP_ID_PAD_WIDTH", "3")) || 3;
   const ids = await allocateIds(db, count);
-  const ts = nowIso();
+  const ts = nowIso2();
   const stmts = [];
   ids.forEach((id) => {
     const seq = Number(id.split("-").pop());
@@ -2677,12 +3329,12 @@ async function openRun(db, b) {
     await db.batch([
       db.prepare("DELETE FROM run_lines WHERE run_id = ?").bind(id),
       db.prepare("DELETE FROM register WHERE run_id = ?").bind(id),
-      db.prepare("UPDATE runs SET total_days = ?, period = ?, generated_at = ? WHERE run_id = ?").bind(den.days, periodLabel(month, year), nowIso(), id)
+      db.prepare("UPDATE runs SET total_days = ?, period = ?, generated_at = ? WHERE run_id = ?").bind(den.days, periodLabel(month, year), nowIso2(), id)
     ]);
   } else if (!existing) {
     await db.prepare(
       "INSERT INTO runs (run_id, month, year, period, status, total_days, reopen_count, reopened_at, generated_at, finalized_at) VALUES (?, ?, ?, ?, 'Draft', ?, 0, '', ?, '')"
-    ).bind(id, month, year, periodLabel(month, year), den.days, nowIso()).run();
+    ).bind(id, month, year, periodLabel(month, year), den.days, nowIso2()).run();
   }
   const pending = await db.prepare(`
     SELECT COUNT(*) AS n FROM employees e
@@ -2855,7 +3507,7 @@ async function finalizeRun(db, runId2) {
       errors: badRows.results.map((r) => r.employee_id + ": " + r.errors)
     }, 400);
   }
-  const ts = nowIso();
+  const ts = nowIso2();
   await db.batch([
     db.prepare("UPDATE runs SET status = 'Finalized', finalized_at = ? WHERE run_id = ?").bind(ts, runId2),
     db.prepare("UPDATE run_lines SET line_status = 'Finalized' WHERE run_id = ?").bind(runId2)
@@ -2869,7 +3521,7 @@ async function reopenRun(db, runId2, b) {
   if (run.status !== "Finalized") return json({ ok: false, message: "Only a finalized month can be reopened." }, 400);
   const s = await summary(db, runId2);
   await db.batch([
-    db.prepare(`UPDATE runs SET status = 'Draft', reopen_count = reopen_count + 1, reopened_at = ?, gross_before_reopen = ? WHERE run_id = ?`).bind(nowIso(), s.gross, runId2),
+    db.prepare(`UPDATE runs SET status = 'Draft', reopen_count = reopen_count + 1, reopened_at = ?, gross_before_reopen = ? WHERE run_id = ?`).bind(nowIso2(), s.gross, runId2),
     db.prepare("UPDATE run_lines SET line_status = CASE WHEN errors = '' THEN 'Draft' ELSE 'Error' END WHERE run_id = ?").bind(runId2)
   ]);
   const after = await summary(db, runId2);
@@ -2886,7 +3538,7 @@ async function slip(db, runId2, employeeId) {
   if (!line) return json({ ok: false, message: "Employee is not in this month." }, 404);
   const company = await companyRow(db);
   const snap = JSON.parse(line.snapshot || "{}");
-  const fyStart = Number(await setting(db, "FY_START_MONTH", "4")) || 4;
+  const fyStart = Number(await setting2(db, "FY_START_MONTH", "4")) || 4;
   const priors = priorRunIds(run.year, run.month, fyStart);
   let reg = [];
   let sums = [];
@@ -2996,17 +3648,19 @@ async function paste(db, runId2, mode, b) {
 }
 async function emailSettings(env) {
   const db = env.DB;
-  const mode = await setting(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
-  const cap = Number(await setting(db, "TEST_EMAIL_CAP", "100"));
+  const mode = await setting2(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
+  const cap = Number(await setting2(db, "TEST_EMAIL_CAP", "100"));
   const sent = Number((await db.prepare("SELECT test_sent FROM email_counter WHERE id = 1").first()).test_sent) || 0;
+  const dailyLimit = Number(await setting2(db, "EMAIL_DAILY_LIMIT", "500")) || 500;
   return json({
     ok: true,
     mode,
     cap,
     sent,
-    testEmail: env.TEST_EMAIL || TEST_EMAIL_DEFAULT,
+    dailyLimit,
+    testEmail: env.TEST_EMAIL || TEST_EMAIL_DEFAULT2,
     productionPhrase: PRODUCE,
-    note: "Test mode replaces every recipient. Production stays off until you type the confirmation phrase."
+    note: "Test mode replaces every recipient. Production stays off until you type the confirmation phrase. The daily send limit (default 500) is the Gmail account cap, separate from the lifetime test cap."
   });
 }
 async function saveEmailSettings(db, b) {
@@ -3014,6 +3668,11 @@ async function saveEmailSettings(db, b) {
     const cap = Math.max(0, Math.min(1e5, Number(b.cap)));
     if (Number.isNaN(cap)) return json({ ok: false, message: "Cap must be a number." }, 400);
     await putSetting(db, "TEST_EMAIL_CAP", cap);
+  }
+  if (b.dailyLimit !== void 0) {
+    const daily = Math.max(1, Math.min(2e3, Number(b.dailyLimit)));
+    if (Number.isNaN(daily)) return json({ ok: false, message: "Daily limit must be a number." }, 400);
+    await putSetting(db, "EMAIL_DAILY_LIMIT", daily);
   }
   if (b.minutes !== void 0) await putSetting(db, "SESSION_TIMEOUT_MINUTES", sessionMinutes(b.minutes));
   if (b.mode) {
@@ -3025,12 +3684,17 @@ async function saveEmailSettings(db, b) {
     if (mode === "test" && phrase !== DISABLE && phrase !== "") {
       return json({ ok: false, message: "To leave production, type " + DISABLE + "." }, 400);
     }
-    if (mode === "test" && await setting(db, "EMAIL_MODE", "test") === "production" && phrase !== DISABLE) {
+    if (mode === "test" && await setting2(db, "EMAIL_MODE", "test") === "production" && phrase !== DISABLE) {
       return json({ ok: false, message: "Type " + DISABLE + " to turn production email off." }, 400);
     }
     await putSetting(db, "EMAIL_MODE", mode);
   }
-  return json({ ok: true, mode: await setting(db, "EMAIL_MODE", "test"), cap: Number(await setting(db, "TEST_EMAIL_CAP", "100")) });
+  return json({
+    ok: true,
+    mode: await setting2(db, "EMAIL_MODE", "test"),
+    cap: Number(await setting2(db, "TEST_EMAIL_CAP", "100")),
+    dailyLimit: Number(await setting2(db, "EMAIL_DAILY_LIMIT", "500"))
+  });
 }
 async function ensureMonthFolder(env, folderPath) {
   try {
@@ -3061,7 +3725,7 @@ async function createJob(request, env, runId2, b) {
   if (limit) ids = ids.slice(0, limit);
   const token = randomToken();
   const jobId = "JOB-" + Date.now().toString(36) + "-" + token.slice(0, 8);
-  const ts = nowIso();
+  const ts = nowIso2();
   const expires = tokenExpiresAt(ts);
   await db.prepare(`INSERT INTO jobs (
       job_id, run_id, kind, status, token_hash, send_email, limit_n, test_override, shards, with_ytd,
@@ -3069,7 +3733,7 @@ async function createJob(request, env, runId2, b) {
     ) VALUES (?, ?, 'payslip', 'running', ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?)`).bind(
     jobId,
     runId2,
-    await sha256(token),
+    await sha2562(token),
     sendEmail ? 1 : 0,
     limit,
     String(b.testOverride || ""),
@@ -3132,7 +3796,8 @@ async function createJob(request, env, runId2, b) {
       await db.prepare("UPDATE jobs SET folder_id = ? WHERE job_id = ?").bind(folderId, jobId).run();
     }
   }
-  const dispatch = b.dispatch !== false;
+  const wantGithub = b.dispatcher === "github";
+  const dispatch = wantGithub && b.dispatch !== false;
   let dispatched = false;
   let dispatchError = "";
   if (dispatch && env.GH_TOKEN) {
@@ -3156,7 +3821,7 @@ async function createJob(request, env, runId2, b) {
     dispatchError = "GH_TOKEN is not set, so the workflow was not started.";
   }
   if (dispatchError) {
-    await db.prepare("UPDATE jobs SET dispatch_error = ?, updated_at = ? WHERE job_id = ?").bind(dispatchError, nowIso(), jobId).run();
+    await db.prepare("UPDATE jobs SET dispatch_error = ?, updated_at = ? WHERE job_id = ?").bind(dispatchError, nowIso2(), jobId).run();
   }
   const payload = {
     ok: true,
@@ -3255,8 +3920,8 @@ async function retryJob(request, env, jobId) {
   const job = await db.prepare("SELECT * FROM jobs WHERE job_id = ?").bind(jobId).first();
   if (!job) return json({ ok: false, message: "Job not found." }, 404);
   const token = randomToken();
-  const ts = nowIso();
-  await db.prepare(`UPDATE jobs SET token_hash = ?, status = 'running', token_expires_at = ?, finished_at = '', updated_at = ?, dispatch_error = '' WHERE job_id = ?`).bind(await sha256(token), tokenExpiresAt(ts), ts, jobId).run();
+  const ts = nowIso2();
+  await db.prepare(`UPDATE jobs SET token_hash = ?, status = 'running', token_expires_at = ?, finished_at = '', updated_at = ?, dispatch_error = '' WHERE job_id = ?`).bind(await sha2562(token), tokenExpiresAt(ts), ts, jobId).run();
   await db.prepare(`UPDATE job_items SET status = 'pending', attempts = 0, updated_at = ? WHERE job_id = ? AND status = 'failed'`).bind(ts, jobId).run();
   const err = await dispatchJob(request, env, job, token, job.shards);
   if (err) await db.prepare("UPDATE jobs SET dispatch_error = ? WHERE job_id = ?").bind(err, jobId).run();
@@ -3268,14 +3933,14 @@ async function requireJob(request, env, jobId, opts = {}) {
   await ensureJobSchema(env.DB);
   const header = request.headers.get("authorization") || "";
   const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
-  if (!token) throw bad(401, "Missing job token");
+  if (!token) throw bad2(401, "Missing job token");
   const job = await env.DB.prepare("SELECT * FROM jobs WHERE job_id = ?").bind(jobId).first();
-  if (!job) throw bad(404, "Job not found");
-  const hashOk = !!job.token_hash && safeEqual(await sha256(token), job.token_hash);
-  if (!hashOk) throw bad(401, "Job token is not active.");
-  const access = jobAccess({ ...job, token_hash: "present" }, nowIso());
+  if (!job) throw bad2(404, "Job not found");
+  const hashOk = !!job.token_hash && safeEqual2(await sha2562(token), job.token_hash);
+  if (!hashOk) throw bad2(401, "Job token is not active.");
+  const access = jobAccess({ ...job, token_hash: "present" }, nowIso2());
   if (!access.ok && !(opts.allowFinished && access.reason === "finished")) {
-    throw bad(401, "Job token is not active.");
+    throw bad2(401, "Job token is not active.");
   }
   return job;
 }
@@ -3295,7 +3960,7 @@ async function finishJob(db, job) {
   if (job.status === "done" || job.finished_at) return json({ ok: true, done: true });
   const open = await openWorkCount(db, job);
   if (open > 0) return json({ ok: true, done: false, open });
-  const ts = nowIso();
+  const ts = nowIso2();
   await db.prepare(`UPDATE jobs SET status = 'done', token_hash = '', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, job.job_id).run();
   return json({ ok: true, done: true });
 }
@@ -3303,7 +3968,7 @@ async function jobRoute(request, env, jobId, action) {
   const job = await requireJob(request, env, jobId, { allowFinished: action === "finish" });
   const db = env.DB;
   if (action === "relay" && request.method === "GET") {
-    if (!relaySecretAllowed(job, nowIso())) throw bad(403, "Relay credentials are only available while the job is running.");
+    if (!relaySecretAllowed(job, nowIso2())) throw bad2(403, "Relay credentials are only available while the job is running.");
     return json({ ok: true, relayUrl: env.RELAY_URL || "", relaySecret: env.RELAY_SECRET || "" });
   }
   if (action === "finish" && request.method === "POST") return finishJob(db, job);
@@ -3345,8 +4010,8 @@ async function shard(env, job, url) {
     byId[l.employee_id] = l;
   });
   const company = await companyRow(db);
-  const mode = await setting(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
-  const testEmail = env.TEST_EMAIL || TEST_EMAIL_DEFAULT;
+  const mode = await setting2(db, "EMAIL_MODE", "test") === "production" ? "production" : "test";
+  const testEmail = env.TEST_EMAIL || TEST_EMAIL_DEFAULT2;
   const items = actionable.map((item) => {
     const line = byId[item.employee_id];
     const snap = line ? JSON.parse(line.snapshot || "{}") : {};
@@ -3414,7 +4079,7 @@ function allowStatus(from, to) {
 }
 async function reportItems(db, job, b) {
   const items = (b.items || []).slice(0, 40);
-  const ts = nowIso();
+  const ts = nowIso2();
   let accepted = 0;
   for (const it of items) {
     const id = String(it.employeeId || "").toUpperCase();
@@ -3448,10 +4113,10 @@ async function reportItems(db, job, b) {
 }
 async function reserveEmails(env, job, b) {
   if (!job.send_email) return json({ ok: true, allowed: 0, reason: "send_email is off" });
-  const mode = await setting(env.DB, "EMAIL_MODE", "test") === "production" ? "production" : "test";
+  const mode = await setting2(env.DB, "EMAIL_MODE", "test") === "production" ? "production" : "test";
   const count = Math.max(0, Math.min(50, Number(b.count) || 0));
   if (mode === "production") return json({ ok: true, allowed: count, mode });
-  const cap = Number(await setting(env.DB, "TEST_EMAIL_CAP", "100"));
+  const cap = Number(await setting2(env.DB, "TEST_EMAIL_CAP", "100"));
   const row = await env.DB.prepare("SELECT test_sent FROM email_counter WHERE id = 1").first();
   const allow = reserveAllowance(Number(row.test_sent) || 0, count, cap);
   if (!allow) return json({ ok: true, allowed: 0, mode, cap, sent: Number(row.test_sent) || 0 });
@@ -3462,7 +4127,7 @@ async function reserveEmails(env, job, b) {
   return json({ ok: true, allowed: allow, mode, cap });
 }
 async function releaseEmails(env, job, b) {
-  const mode = await setting(env.DB, "EMAIL_MODE", "test") === "production" ? "production" : "test";
+  const mode = await setting2(env.DB, "EMAIL_MODE", "test") === "production" ? "production" : "test";
   if (mode !== "test") return json({ ok: true, released: 0 });
   const n = Math.max(0, Math.min(50, Number(b.count) || 0));
   await env.DB.prepare("UPDATE email_counter SET test_sent = MAX(0, test_sent - ?) WHERE id = 1").bind(n).run();
@@ -3480,13 +4145,13 @@ async function saveMetrics(db, job, b) {
     failed: num(b.failed)
   };
   await db.prepare(`INSERT INTO job_metrics (job_id, shard, payload, created_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(job_id, shard) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at`).bind(job.job_id, Number(b.shard) || 0, JSON.stringify(payload), nowIso()).run();
+    ON CONFLICT(job_id, shard) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at`).bind(job.job_id, Number(b.shard) || 0, JSON.stringify(payload), nowIso2()).run();
   return json({ ok: true });
 }
 async function saveLogs(db, job, b) {
   const messages = (b.messages || []).slice(0, 20).map((m) => String(m).slice(0, 500));
   if (!messages.length) return json({ ok: true });
-  const ts = nowIso();
+  const ts = nowIso2();
   await db.batch(messages.map((m) => db.prepare(
     "INSERT INTO job_logs (job_id, shard, at, message) VALUES (?, ?, ?, ?)"
   ).bind(job.job_id, Number(b.shard) || 0, ts, m)));
@@ -4056,6 +4721,8 @@ async function openRun(runId, page=1) {
     table.append(tr);
   });
   const actions = [];
+  let slipPanel = null;
+  let sendBtn = null;
   if (run.status !== 'Finalized') {
     actions.push(el('button', { class:'btn', type:'button', text:'Save & recalculate', onclick: async () => {
       if (!edits.size) { toast('Nothing to save.'); return; }
@@ -4075,7 +4742,33 @@ async function openRun(runId, page=1) {
       try { const res = await api('/api/runs/' + runId + '/reopen', { method:'POST', body: JSON.stringify({ phrase }) }); toast(res.message); openRun(runId, page); }
       catch (e) { toast(e.message); }
     }}));
-    actions.push(el('button', { class:'btn', type:'button', text:'Generate & email slips', onclick: () => jobForm(runId) }));
+    slipPanel = el('div');
+    sendBtn = el('button', { class:'btn', type:'button', text:'Send by email', disabled:'disabled' });
+    sendBtn.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/runs/' + runId + '/emails', { method:'POST', body:'{}' });
+        toast(res.message);
+        pollPayslips(runId, slipPanel, sendBtn);
+      } catch (e) { toast(e.message); }
+    });
+    actions.push(el('button', { class:'btn', type:'button', text:'Generate payslips', onclick: async () => {
+      try {
+        const res = await api('/api/runs/' + runId + '/payslips', { method:'POST', body:'{}' });
+        toast(res.message);
+        pollPayslips(runId, slipPanel, sendBtn);
+      } catch (e) { toast(e.message); }
+    }}));
+    actions.push(sendBtn);
+    actions.push(el('button', { class:'btn secondary', type:'button', text:'Retry failed', onclick: async () => {
+      try {
+        const gen = await api('/api/runs/' + runId + '/payslips/retry', { method:'POST', body:'{}' });
+        toast(gen.message);
+        const mail = await api('/api/runs/' + runId + '/emails/retry', { method:'POST', body:'{}' }).catch((e) => ({ message: e.message }));
+        if (mail && mail.message && mail.message !== gen.message) toast(mail.message);
+        pollPayslips(runId, slipPanel, sendBtn);
+      } catch (e) { toast(e.message); }
+    }}));
+    actions.push(el('button', { class:'btn secondary', type:'button', text:'GitHub Actions fallback', onclick: () => jobForm(runId) }));
   }
   actions.push(el('button', { class:'btn secondary', type:'button', text:'Back to runs', onclick: () => { if (guardLeave()) { state.dirty=false; viewPayroll(); } } }));
   card.append(el('div', { class:'table-wrap' }, [el('p', { class:'hint', text:'Swipe sideways if a column is off the screen.' }), table]));
@@ -4085,6 +4778,10 @@ async function openRun(runId, page=1) {
     el('button', { class:'btn secondary', type:'button', text:'Next', onclick: () => { if (page * data.pageSize < data.total) openRun(runId, page+1); } }),
   ]));
   card.append(el('div', { class:'actions' }, actions));
+  if (slipPanel) {
+    card.append(slipPanel);
+    pollPayslips(runId, slipPanel, sendBtn);
+  }
   $('#main').replaceChildren(card);
 }
 
@@ -4139,6 +4836,28 @@ async function showSlip(runId, employeeId) {
   $('#main').replaceChildren(card);
 }
 
+let payslipPoll = 0;
+async function pollPayslips(runId, panel, sendBtn) {
+  clearTimeout(payslipPoll);
+  try {
+    const s = await api('/api/runs/' + encodeURIComponent(runId) + '/payslips');
+    const g = s.generate || {};
+    const em = s.email || {};
+    const kids = [
+      el('p', { text: (g.uploaded || 0) + ' of ' + (g.total || 0) + ' uploaded. Failed ' + (g.failed || 0) + '.' }),
+    ];
+    if (s.confirmed) kids.push(msgBox('ok', s.confirmed));
+    kids.push(el('p', { class:'hint', text: 'Email: queued ' + (em.queued || 0) + ', sent ' + (em.sent || 0) + ', failed ' + (em.failed || 0) + ', deferred ' + (em.deferred || 0) + '.' }));
+    panel.replaceChildren(...kids);
+    if (sendBtn) sendBtn.disabled = !s.canEmail;
+    const busy = (g.pending || 0) + (g.working || 0) + (em.queued || 0) > 0;
+    if (busy) payslipPoll = setTimeout(() => pollPayslips(runId, panel, sendBtn), 2000);
+    else if ((em.deferred || 0) > 0) payslipPoll = setTimeout(() => pollPayslips(runId, panel, sendBtn), 30000);
+  } catch (e) {
+    panel.replaceChildren(el('p', { class:'hint', text: e.message }));
+  }
+}
+
 async function jobForm(runId) {
   const send = el('input', { type:'checkbox' });
   const limit = input({ type:'number', placeholder:'blank = everyone' });
@@ -4146,8 +4865,8 @@ async function jobForm(runId) {
   const shards = input({ type:'number', value:'4', min:'1', max:'25' });
   const box = el('div');
   const card = el('div', { class:'card' }, [
-    el('h2', { text:'Generate and email slips' }),
-    el('p', { class:'hint', text:'PDFs are rendered by GitHub Actions, not by this Worker. In test mode every recipient is replaced and the lifetime cap still applies.' }),
+    el('h2', { text:'GitHub Actions fallback' }),
+    el('p', { class:'hint', text:'Optional. The Generate payslips and Send by email buttons run inside Cloudflare. Use this only if that pipeline is unavailable. In test mode every recipient is replaced and the lifetime cap still applies.' }),
     el('label', {}, [send, ' Send email']),
     field('Limit (optional)', limit),
     field('Recipient override (production only)', override),
@@ -4155,7 +4874,7 @@ async function jobForm(runId) {
     el('div', { class:'actions' }, [el('button', { class:'btn', type:'button', text:'Start job', onclick: async () => {
       const res = await api('/api/runs/' + runId + '/jobs', { method:'POST', body: JSON.stringify({
         sendEmail: send.checked, limit: limit.value ? Number(limit.value) : null,
-        testOverride: override.value, shards: Number(shards.value) || 4, dispatch: true,
+        testOverride: override.value, shards: Number(shards.value) || 4, dispatch: true, dispatcher: 'github',
       }) });
       toast(res.message);
       if (res.runnerToken) box.replaceChildren(msgBox('amber', 'Workflow was not started (' + (res.dispatchError || 'dispatch skipped') + '). Runner token (copy now): ' + res.runnerToken));
@@ -4206,6 +4925,7 @@ async function viewEmail() {
   [['test','Test'],['production','Production']].forEach(([v, t]) => { const o = el('option', { value:v, text:t }); if (v===s.mode) o.selected = true; mode.append(o); });
   const phrase = input({ placeholder: s.productionPhrase });
   const cap = input({ type:'number', value:String(s.cap) });
+  const daily = input({ type:'number', value:String(s.dailyLimit || 500), min:'1', max:'2000' });
   const mins = input({ type:'number', value:'60', min:'1' });
   const me = await api('/api/me');
   mins.value = String(me.sessionMinutes);
@@ -4213,12 +4933,12 @@ async function viewEmail() {
   card.append(el('h2', { text:'Email and session' }));
   card.append(el('p', { text:'Test inbox: ' + s.testEmail + '. Sent ' + s.sent + ' of cap ' + s.cap + '.' }));
   card.append(el('p', { class:'hint', text: s.note }));
-  card.append(field('Mode', mode), field('Confirmation phrase', phrase), field('Test email cap', cap), field('Session minutes (1 or more)', mins));
+  card.append(field('Mode', mode), field('Confirmation phrase', phrase), field('Test email cap (lifetime)', cap), field('Daily send limit', daily), field('Session minutes (1 or more)', mins));
   card.append(el('div', { class:'actions' }, [el('button', { class:'btn', type:'submit', text:'Save' })]));
   card.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
-      const res = await api('/api/settings/email', { method:'PUT', body: JSON.stringify({ mode: mode.value, phrase: phrase.value, cap: Number(cap.value), minutes: Number(mins.value) }) });
+      const res = await api('/api/settings/email', { method:'PUT', body: JSON.stringify({ mode: mode.value, phrase: phrase.value, cap: Number(cap.value), dailyLimit: Number(daily.value), minutes: Number(mins.value) }) });
       toast('Saved. Mode is ' + res.mode + '.');
       boot();
     } catch (e) { toast(e.message); }
@@ -4257,6 +4977,9 @@ var index_default = {
       if (status === 500) console.error(err.stack || err.message);
       return Response.json(body, { status });
     }
+  },
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(resumePipelines(env, ctx));
   }
 };
 export {
