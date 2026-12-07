@@ -7,3 +7,4 @@ export * from './payroll.js';
 export * from './ytd.js';
 export * from './synthetic.js';
 export * from './runner.js';
+export * from './pipeline.js';

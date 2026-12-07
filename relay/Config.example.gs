@@ -4,9 +4,11 @@
  *
  * ALLOWED_RECIPIENTS is optional. Leave it blank to allow any recipient.
  * When it is set, the relay refuses mail to any other address.
+ * RELAY_MAILER is gmail (Gmail advanced service, about 500 a day) or mailapp.
  */
 var RELAY_CONFIG = {
   RELAY_SECRET: 'change-me',
   ROOT_FOLDER_ID: 'your-drive-folder-id',
-  ALLOWED_RECIPIENTS: 'office.corporatecentral@gmail.com'
+  ALLOWED_RECIPIENTS: 'office.corporatecentral@gmail.com',
+  RELAY_MAILER: 'gmail'
 };

@@ -1,5 +1,6 @@
 import { handle } from './app.js';
 import { page } from './ui.js';
+import { resumePipelines } from './pipeline.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -25,5 +26,8 @@ export default {
       if (status === 500) console.error(err.stack || err.message);
       return Response.json(body, { status });
     }
+  },
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(resumePipelines(env, ctx));
   },
 };

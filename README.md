@@ -1,6 +1,6 @@
 # Dream Payroll
 
-A zero-cost payroll app for one company. The admin UI and the payroll API run on a Cloudflare Worker with D1. Payslip PDFs are rendered in GitHub Actions (pdf-lib, no Chromium) and a Google Apps Script relay stores them in Drive and sends the mail.
+A zero-cost payroll app for one company. The admin UI, the payroll API, and the payslip pipeline run on Cloudflare Workers (free plan only). A second Worker renders each PDF with pdf-lib. A Google Apps Script relay stores the file in Drive and sends it with the Gmail advanced service. GitHub Actions (`payslips.yml`) is an optional fallback, not the default.
 
 Statutory rates in the seed data are placeholders (PF 12% / 12% on min(Basic, 15000), ESIC 0.75% / 3.25% when full-month gross is under 21000, professional tax off). A chartered accountant still has to confirm them.
 
@@ -8,28 +8,31 @@ Statutory rates in the seed data are placeholders (PF 12% / 12% on min(Basic, 15
 
 ```
 Browser  →  Worker (dream-payroll) + D1
-                 │  creates a job, one item per employee
+                 │  Generate payslips / Send by email
+                 │  one slip per self-fetch, about 22 in flight
+                 │  cron every minute resumes anything stuck
                  ▼
-            GitHub Actions  payslips.yml   (up to 25 shards)
-                 │  pdf-lib renders A4 slips
-                 │  fetches relay URL + secret from the job API
-                 ▼
-            Apps Script relay  →  Drive folder per month, MailApp
+            Worker (dream-payroll-pdf)   pdf-lib, one slip
                  │
-                 └─ reports status back to the Worker
+                 ▼
+            Apps Script relay  →  Drive folder per month
+                                 → Gmail.Users.Messages.send (MailApp is a fallback)
 ```
 
-The payroll math lives in `engine/` and is shared by the Worker and the test suite. The Worker never builds a PDF. Each request computes at most 20 employees so it can stay inside the Workers Free CPU budget.
+The payroll math lives in `engine/` and is shared by the Worker and the test suite. The UI Worker does not import pdf-lib. Each payroll request computes at most 20 employees so it can stay inside the Workers Free CPU budget. Each PDF invocation renders one slip.
+
+Queues and Workflows are on the free plan, and neither is used. Queues allow 10,000 operations a day, and a message typically costs three (write, read, delete), so a 500-person generate plus email is already about 3,000 operations before retries. Workflows allow 3,000 steps a day, and the same month is about 1,000 steps before a second run or a retry. Self-chained fetches use the 100,000 request/day budget instead: one request per slip, plus one cron request a minute (1,440 a day). Fetch time waiting on the relay does not count as CPU. A D1 counter (`pipeline_slots`) keeps about 22 relay calls in flight, under the Apps Script concurrency of about 30.
 
 ## What you deploy
 
 | Piece | Path |
 |---|---|
-| Worker bundle (upload this one file) | `worker/dist/worker.js` |
-| Wrangler config | `worker/wrangler.toml` |
+| UI Worker bundle | `worker/dist/worker.js` |
+| PDF Worker bundle | `worker/dist/pdf-worker.js` |
+| Wrangler config | `worker/wrangler.toml`, `worker/wrangler.pdf.toml` |
 | D1 schema | `worker/schema.sql` |
 | Apps Script relay | `relay/Code.gs`, `relay/appsscript.json` |
-| Actions workflow | `.github/workflows/payslips.yml` (must be on `main` before dispatch works) |
+| Actions workflow (optional fallback) | `.github/workflows/payslips.yml` |
 
 `compatibility_date` is **`2024-12-01`**. There are **no compatibility flags**.
 
@@ -47,7 +50,27 @@ Apply the schema once (statements are idempotent):
 npx wrangler d1 execute dream-payroll --remote --file=worker/schema.sql --config worker/wrangler.toml
 ```
 
-If you upload the script through the Cloudflare API instead of Wrangler, attach the D1 binding `DB` to that database yourself. The bundle does not embed the binding.
+If you upload the scripts through the Cloudflare API instead of Wrangler, create these on the account. Nothing here is a paid add-on.
+
+| What | API object | Value |
+|---|---|---|
+| PDF script | Worker script | name `dream-payroll-pdf`, module from `worker/dist/pdf-worker.js`, `compatibility_date` `2024-12-01` |
+| Service binding on `dream-payroll` | `services` binding | name `PDF_RENDERER`, service `dream-payroll-pdf` |
+| Cron on `dream-payroll` | trigger | `* * * * *` |
+| D1 binding | `d1_databases` | name `DB`, database `dream-payroll` (`6b050ce5-56d4-4eb4-8de7-c60d74ffc001`) |
+| Optional plain var | `vars` | `WORKER_PUBLIC_URL` = `https://dream-payroll.rdk-payroll.workers.dev` (not a secret; clicks store the request origin, the cron uses this only as a fallback) |
+
+Do not create a Queue or a Workflow. The bundles do not embed bindings.
+
+An existing database grows these on the next payslip request (`ensurePipelineSchema`). New databases get them from `schema.sql`.
+
+| Change | Statement |
+|---|---|
+| `jobs.worker_origin` | `ALTER TABLE jobs ADD COLUMN worker_origin TEXT NOT NULL DEFAULT ''` |
+| `job_items.deferred_until` | `ALTER TABLE job_items ADD COLUMN deferred_until TEXT NOT NULL DEFAULT ''` |
+| in-flight cap | `CREATE TABLE pipeline_slots (id INTEGER PRIMARY KEY CHECK (id = 1), inflight INTEGER NOT NULL DEFAULT 0)` and one row `(1, 0)` |
+| daily send counter | `CREATE TABLE email_daily (day TEXT PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0)` |
+| setting | `INSERT INTO settings (key, value) VALUES ('EMAIL_DAILY_LIMIT', '500')` |
 
 ### Worker secrets
 
@@ -55,7 +78,7 @@ If you upload the script through the Cloudflare API instead of Wrangler, attach 
 |---|---|
 | `ADMIN_PASSWORD` | Password for the `admin` user. Checked with PBKDF2-SHA256, 10,000 iterations (WebCrypto). |
 | `SESSION_SECRET` | Mixed into the session-token hash. Rotating it signs everyone out. |
-| `GH_TOKEN` | GitHub token that can dispatch `payslips.yml` on `officecorporatecentral-pixel/dream-payroll`. Fine-grained: Actions read/write on this repo is enough. |
+| `GH_TOKEN` | Only for the GitHub Actions fallback. Fine-grained: Actions read/write on this repo is enough. The two admin buttons do not use it. |
 | `RELAY_URL` | Apps Script web app `/exec` URL. |
 | `RELAY_SECRET` | Same value as the relay's Script Property `RELAY_SECRET`. |
 | `TEST_EMAIL` | Inbox that receives every message while email mode is `test`. Defaults to `office.corporatecentral@gmail.com` if unset. |
@@ -69,18 +92,19 @@ Nothing in this repo is a live password, token, or folder id.
 1. Create an Apps Script project owned by the consumer Gmail account that should send the mail.
 2. Paste `relay/Code.gs` and `relay/appsscript.json`. Copy `relay/Config.example.gs` to `relay/Config.gs` (that file is gitignored) if you cannot set Script Properties from clasp.
 3. Set `RELAY_SECRET` and `ROOT_FOLDER_ID`, either as Script Properties or in `RELAY_CONFIG`. Optional `ALLOWED_RECIPIENTS` is a comma-separated list; when it is set, mail to any other address is rejected.
-4. Run `authorizeRelay` once from the editor and accept the Drive and Mail consent screen.
-5. Deploy as a web app: execute as **me**, access **anyone**.
+4. Run `authorizeRelay` once from the editor and accept the consent screen. After this version (it adds `gmail.send` and the Gmail advanced service), run `authorizeRelay` **again** and accept the new screen. That is a one-time re-authorization. The function does not call `Gmail.Users.getProfile`, so it does not ask for `gmail.readonly`.
+5. Deploy a new web app version: execute as **me**, access **anyone**.
 6. Put the `/exec` URL in `RELAY_URL` and the same secret in `RELAY_SECRET`.
 
 `doPost` checks the secret in constant time. Actions:
 
 - `ping` — returns `MailApp.getRemainingDailyQuota()`.
-- `ensureFolder` — `{ folderPath }` finds or creates the month folder under the root and returns its id. The Worker calls this once before it dispatches a job. Folder create takes a short script lock so parallel shards cannot make a second folder with the same name.
+- `ensureFolder` — `{ folderPath }` finds or creates the month folder under the root and returns its id. Generate calls this once. Folder create takes a short script lock so two callers cannot make a second folder with the same name.
 - `upload` — batch of `{ name, folderId or folderPath, base64 }`. A `folderId` is used as-is. A path is resolved under the same lock. If a file with that name already exists in the folder, the existing file id is returned.
-- `email` — batch via `MailApp`. When the daily quota is 0, remaining items come back `deferred`.
+- `sendFromDrive` — `{ to, subject, html, driveFileId, filename }`. The default mailer reads the PDF from Drive and sends it with `Gmail.Users.Messages.send` (a MIME message, base64url, no padding). That counts against the account's Gmail sending limit, about **500 a day** on consumer Gmail, not the MailApp quota of about 100. A quota or rate error comes back `deferred: true`. `ALLOWED_RECIPIENTS` still rejects anyone else and does not send.
+- `email` — the old MailApp path, still used by the GitHub Actions fallback. Set script property `RELAY_MAILER` to `mailapp` (or `RELAY_CONFIG.RELAY_MAILER`) and `sendFromDrive` uses MailApp too.
 
-A consumer Gmail account can send on the order of **100 recipients a day**. The runner stops when the quota is exhausted and marks the rest `email_deferred`. Run **Retry** the next day and it continues from Drive file ids already stored; it does not upload or email those slips again. Production volume of 500 emails a day needs Google Workspace or Gmail API OAuth. This relay cannot do that on a free Gmail account.
+The Worker stores `EMAIL_DAILY_LIMIT` in D1 (default 500). When that counter is full, or the relay returns a quota error, the item is `email_deferred` with `deferred_until` at the next UTC midnight. The one-minute cron moves those rows back to `pending` and continues. The attempt cap is not burned for a quota deferral. A hard failure still stops after 3 attempts.
 
 ## Run a month
 
@@ -89,8 +113,9 @@ A consumer Gmail account can send on the order of **100 recipients a day**. The 
 3. Payroll → pick the month (it stays put when you leave the screen) → **Generate**. The page calls compute in batches of 20. The toast gross is the sum of the lines, including miscellaneous earnings.
 4. Edit payable days, hold, and miscellaneous items. **Save & recalculate**. Payable days of 0 zeros earnings, fixed items, statutory amounts, and miscellaneous items, so a leftover recovery cannot create a negative net.
 5. **Finalize** (two confirmations). The grid still shows CTC and status.
-6. **Generate & email slips**. Choose send-email, an optional limit, and 1–25 shards. In test mode every recipient is replaced with `TEST_EMAIL`, and a D1 counter enforces `TEST_EMAIL_CAP` (default 100, lifetime).
-7. Open the progress page for live counts, per-employee status, logs, and a CSV export.
+6. **Generate payslips**. The Worker renders one PDF at a time in `dream-payroll-pdf`, uploads it through the relay, and keeps going by fetching itself. The page polls every 2 seconds: uploaded X of N, failed, and a **Retry failed** button. When the run is finished the page says **All N payslips generated**. Slips that already have a Drive file are skipped.
+7. **Send by email** stays disabled until that confirmation. It queues one message per employee who has not already been sent this run. Test mode still replaces every recipient with `TEST_EMAIL`, and the lifetime `TEST_EMAIL_CAP` (default 100) is counted in D1. Production still requires the phrase `ENABLE PRODUCTION EMAIL` on the Email screen. A second click does not send a second copy.
+8. **GitHub Actions fallback** is the old path (shards, `payslips.yml`). It is not used by the two buttons. Its progress page still has per-employee status, logs, and a CSV export.
 
 Email mode stays **test** until an admin switches it to production and types `ENABLE PRODUCTION EMAIL`. Switching back requires `DISABLE PRODUCTION EMAIL`.
 
@@ -158,11 +183,17 @@ node scripts/e2e.js
 
 | Limit | Budget | How this stays inside it |
 |---|---|---|
-| Workers Free CPU | 10 ms per request | Payroll is chunked (20 employees). Lists are paginated. No PDF work in the Worker. Login is the heavy request (PBKDF2, 10,000 iterations). |
-| Workers requests | 100,000 / day | Slip rendering runs on GitHub Actions, not in the Worker. |
+| Workers Free CPU | 10 ms per invocation | Payroll is chunked (20 employees). One slip per PDF invocation. Login is the heavy UI request (PBKDF2, 10,000 iterations). |
+| Workers requests | 100,000 / day | One request per slip, plus the cron (1,440/day). Subrequests (the relay fetch, the service binding) are not extra requests. 50 subrequests per invocation; a pump uses a handful. |
+| Workers duration | not billed on Free | Waiting on Drive or Gmail is not CPU. |
+| Queues Free | 10,000 operations / day | Not used. See Architecture. |
+| Workflows Free | 3,000 steps / day, still 10 ms CPU per step | Not used. See Architecture. |
+| Cron | counts as a request | `* * * * *` on `dream-payroll` only. |
 | D1 Free | 5 million reads / day, 100,000 writes / day, 500 MB | Batched statements. One line plus its register rows per employee. |
-| GitHub Actions | 2,000 minutes / month on a public repo | pdf-lib, no browser. Matrix of up to 25 shards. Upload batches of about 40 files stay under the Apps Script 6-minute cap. |
-| Apps Script mail | about 100 recipients / day on consumer Gmail | Cap is checked, leftovers are `email_deferred`, retry resumes. |
+| GitHub Actions | 2,000 minutes / month on a public repo | Optional fallback only. |
+| Gmail send | about 500 recipients / day on consumer Gmail | `sendFromDrive` via the advanced service. `EMAIL_DAILY_LIMIT` defaults to 500. Quota leftovers are `email_deferred` until the next UTC day. |
+| MailApp | about 100 recipients / day | Used only when `RELAY_MAILER` is `mailapp`, and by the Actions fallback `email` action. |
+| Test emails | `TEST_EMAIL_CAP` default 100, lifetime, counted in D1 | Test mode overrides every recipient. A hard failure returns the reserved slot. Hitting the cap marks the item failed and does not retry it forever. |
 | Drive | consumer storage quota | PDFs live in the owner's Drive, not in D1. |
 
 ## Assumptions
@@ -173,4 +204,5 @@ node scripts/e2e.js
 - The on-screen slip is HTML. The PDF is the same figures in an A4 layout (Helvetica, “Rs” because the built-in font has no rupee sign).
 - Company logo upload is not stored (no R2). Company name, address, and codes are text.
 - Bank, PF ECR, and ESIC files are not generated. A draft month says why those downloads are absent.
-- `workflow_dispatch` only works after `.github/workflows/payslips.yml` is on the default branch (`main`, or `GH_REF`).
+- The GitHub fallback's `workflow_dispatch` only works after `.github/workflows/payslips.yml` is on the default branch (`main`, or `GH_REF`). The two buttons do not need it.
+- Node wall time for `renderPayslipPdf` on the November sample slip (about 2.8 KB) is the stand-in for Workers CPU, not an isolate trace. The first call in a process, which also warms Helvetica, took 30 ms. The next 40 calls were min 1.5 ms, median 2.0 ms, mean 2.7 ms, p95 6.7 ms, max 7.5 ms. Warm calls fit in 10 ms. The cold call does not, so a brand-new PDF isolate can fail its first slip; the item is retried (3 attempts) and later calls on that isolate stay under the cap. That is why each invocation renders one slip, on the PDF Worker, with the font touched once per isolate.

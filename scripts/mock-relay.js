@@ -49,7 +49,7 @@ function handle(body) {
     });
     return { status: 200, body: { ok: true, results, stats } };
   }
-  if (body.action === 'email') {
+  if (body.action === 'sendFromDrive' || body.action === 'email') {
     const results = [];
     for (const item of body.items || []) {
       if (quota <= 0) {

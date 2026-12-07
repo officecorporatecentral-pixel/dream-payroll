@@ -12,6 +12,7 @@ import {
   tokenExpiresAt,
 } from '../../engine/index.js';
 import { IMPORT_HEADERS, csvObjects, recordToEmployee } from '../../engine/csv.js';
+import { payslipStatus, pumpRequest, retryEmail, retryGenerate, startEmail, startGenerate } from './pipeline.js';
 
 const PBKDF2_ITERS = 10000;
 const CHUNK = 20;
@@ -524,7 +525,7 @@ async function computeRows(db, run, bundle, rows) {
   }
 }
 
-export async function handle(request, env) {
+export async function handle(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
@@ -550,6 +551,8 @@ export async function handle(request, env) {
     if (!auth.ok) throw bad(auth.status, auth.message);
     return jobItemsPage(env.DB, id, url);
   }
+
+  if (method === 'POST' && path === '/api/internal/pump') return pumpRequest(request, env, ctx);
 
   const jobMatch = path.match(/^\/api\/jobs\/([^/]+)\/(shard|items|reserve-emails|release-emails|relay|metrics|logs|finish)$/);
   if (jobMatch && !(jobMatch[2] === 'items' && method === 'GET')) {
@@ -635,6 +638,15 @@ export async function handle(request, env) {
   if (runPaste && method === 'POST') {
     return paste(db, decodeURIComponent(runPaste[1]), runPaste[2], await readBody(request));
   }
+  const runPayslips = path.match(/^\/api\/runs\/([^/]+)\/payslips$/);
+  if (runPayslips && method === 'GET') return json({ ok: true, ...(await payslipStatus(db, decodeURIComponent(runPayslips[1]))) });
+  if (runPayslips && method === 'POST') return json(await startGenerate(env, ctx, request, decodeURIComponent(runPayslips[1])));
+  const runPayslipRetry = path.match(/^\/api\/runs\/([^/]+)\/payslips\/retry$/);
+  if (runPayslipRetry && method === 'POST') return json(await retryGenerate(env, ctx, request, decodeURIComponent(runPayslipRetry[1])));
+  const runEmails = path.match(/^\/api\/runs\/([^/]+)\/emails$/);
+  if (runEmails && method === 'POST') return json(await startEmail(env, ctx, request, decodeURIComponent(runEmails[1])));
+  const runEmailRetry = path.match(/^\/api\/runs\/([^/]+)\/emails\/retry$/);
+  if (runEmailRetry && method === 'POST') return json(await retryEmail(env, ctx, request, decodeURIComponent(runEmailRetry[1])));
   const runJob = path.match(/^\/api\/runs\/([^/]+)\/jobs$/);
   if (runJob && method === 'POST') return createJob(request, env, decodeURIComponent(runJob[1]), await readBody(request));
   const runOne = path.match(/^\/api\/runs\/([^/]+)$/);
@@ -1325,11 +1337,12 @@ async function emailSettings(env) {
   const mode = (await setting(db, 'EMAIL_MODE', 'test')) === 'production' ? 'production' : 'test';
   const cap = Number(await setting(db, 'TEST_EMAIL_CAP', '100'));
   const sent = Number((await db.prepare('SELECT test_sent FROM email_counter WHERE id = 1').first()).test_sent) || 0;
+  const dailyLimit = Number(await setting(db, 'EMAIL_DAILY_LIMIT', '500')) || 500;
   return json({
-    ok: true, mode, cap, sent,
+    ok: true, mode, cap, sent, dailyLimit,
     testEmail: env.TEST_EMAIL || TEST_EMAIL_DEFAULT,
     productionPhrase: PRODUCE,
-    note: 'Test mode replaces every recipient. Production stays off until you type the confirmation phrase.',
+    note: 'Test mode replaces every recipient. Production stays off until you type the confirmation phrase. The daily send limit (default 500) is the Gmail account cap, separate from the lifetime test cap.',
   });
 }
 async function saveEmailSettings(db, b) {
@@ -1337,6 +1350,11 @@ async function saveEmailSettings(db, b) {
     const cap = Math.max(0, Math.min(100000, Number(b.cap)));
     if (Number.isNaN(cap)) return json({ ok: false, message: 'Cap must be a number.' }, 400);
     await putSetting(db, 'TEST_EMAIL_CAP', cap);
+  }
+  if (b.dailyLimit !== undefined) {
+    const daily = Math.max(1, Math.min(2000, Number(b.dailyLimit)));
+    if (Number.isNaN(daily)) return json({ ok: false, message: 'Daily limit must be a number.' }, 400);
+    await putSetting(db, 'EMAIL_DAILY_LIMIT', daily);
   }
   if (b.minutes !== undefined) await putSetting(db, 'SESSION_TIMEOUT_MINUTES', sessionMinutes(b.minutes));
   if (b.mode) {
@@ -1353,7 +1371,12 @@ async function saveEmailSettings(db, b) {
     }
     await putSetting(db, 'EMAIL_MODE', mode);
   }
-  return json({ ok: true, mode: await setting(db, 'EMAIL_MODE', 'test'), cap: Number(await setting(db, 'TEST_EMAIL_CAP', '100')) });
+  return json({
+    ok: true,
+    mode: await setting(db, 'EMAIL_MODE', 'test'),
+    cap: Number(await setting(db, 'TEST_EMAIL_CAP', '100')),
+    dailyLimit: Number(await setting(db, 'EMAIL_DAILY_LIMIT', '500')),
+  });
 }
 
 async function ensureMonthFolder(env, folderPath) {
@@ -1441,7 +1464,8 @@ async function createJob(request, env, runId, b) {
       await db.prepare('UPDATE jobs SET folder_id = ? WHERE job_id = ?').bind(folderId, jobId).run();
     }
   }
-  const dispatch = b.dispatch !== false;
+  const wantGithub = b.dispatcher === 'github';
+  const dispatch = wantGithub && b.dispatch !== false;
   let dispatched = false;
   let dispatchError = '';
   if (dispatch && env.GH_TOKEN) {

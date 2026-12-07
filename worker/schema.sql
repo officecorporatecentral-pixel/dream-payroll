@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   token_expires_at TEXT NOT NULL DEFAULT '',
   finished_at TEXT NOT NULL DEFAULT '',
   folder_id TEXT NOT NULL DEFAULT '',
+  worker_origin TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -222,6 +223,7 @@ CREATE TABLE IF NOT EXISTS job_items (
   pdf_done_at TEXT NOT NULL DEFAULT '',
   uploaded_at TEXT NOT NULL DEFAULT '',
   emailed_at TEXT NOT NULL DEFAULT '',
+  deferred_until TEXT NOT NULL DEFAULT '',
   UNIQUE (run_id, employee_id, kind)
 );
 
@@ -251,6 +253,17 @@ CREATE TABLE IF NOT EXISTS email_counter (
 INSERT OR IGNORE INTO login_guard (id, fails, locked_until) VALUES (1, 0, '');
 INSERT OR IGNORE INTO email_counter (id, test_sent) VALUES (1, 0);
 
+CREATE TABLE IF NOT EXISTS pipeline_slots (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  inflight INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO pipeline_slots (id, inflight) VALUES (1, 0);
+
+CREATE TABLE IF NOT EXISTS email_daily (
+  day TEXT PRIMARY KEY,
+  sent INTEGER NOT NULL DEFAULT 0
+);
+
 INSERT OR IGNORE INTO company (id, name, address, phone, email, pan, tan, gstin, pf_code, esic_code)
 VALUES (
   1,
@@ -274,6 +287,7 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
   ('FY_START_MONTH', '4'),
   ('EMAIL_MODE', 'test'),
   ('TEST_EMAIL_CAP', '100'),
+  ('EMAIL_DAILY_LIMIT', '500'),
   ('PAYSLIP_FOLDER_NAME', 'Payslips'),
   ('SCHEMA_VERSION', '1');
 

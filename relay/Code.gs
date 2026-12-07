@@ -9,12 +9,14 @@
  * ALLOWED_RECIPIENTS is an optional comma-separated list. When it is set, mail
  * to any other address is rejected.
  *
- * A consumer Gmail account can send about 100 messages a day. When
- * MailApp.getRemainingDailyQuota() hits 0 this relay marks the rest deferred
- * so the runner can resume the next day. Five hundred messages a day needs
- * Google Workspace or Gmail API OAuth.
+ * Mail is sent with the Gmail advanced service (Gmail.Users.Messages.send) so
+ * a consumer account uses its Gmail sending limit (about 500 a day) instead of
+ * the MailApp Apps Script quota (about 100 a day). Set RELAY_MAILER to mailapp
+ * to fall back to MailApp. When a send hits a quota or rate error the item
+ * comes back deferred so the Worker can resume the next day.
  *
- * Run authorizeRelay once from the editor to grant Drive and Mail consent.
+ * Run authorizeRelay once from the editor. After gmail.send is added to the
+ * manifest, run it again and accept the new consent screen.
  */
 
 function doPost(e) {
@@ -28,20 +30,25 @@ function doPost(e) {
     if (body.action === 'ensureFolder') return json_(ensureFolder_(body.folderPath, cfg.root));
     if (body.action === 'upload') return json_(upload_(body.items || [], cfg.root));
     if (body.action === 'email') return json_(email_(body.items || [], cfg.allowed));
+    if (body.action === 'sendFromDrive') return json_(sendFromDrive_(body.items || [], cfg.allowed));
     return json_({ ok: false, error: 'unknown action' });
   } catch (err) {
     return json_({ ok: false, error: String(err && err.message || err) });
   }
 }
 
-/** First-time consent. Touches Drive and Mail so Apps Script shows the Allow screen. */
+/**
+ * First-time consent, and the one-time re-consent after gmail.send is added.
+ * Touches Drive and Mail so Apps Script shows the Allow screen. Does not call
+ * Gmail.Users.getProfile (that would ask for gmail.readonly as well).
+ */
 function authorizeRelay() {
   var cfg = relayConfig_();
   DriveApp.getRootFolder();
   if (cfg.root) DriveApp.getFolderById(cfg.root);
   var quota = MailApp.getRemainingDailyQuota();
-  Logger.log('Relay authorized. Remaining daily quota: ' + quota);
-  return 'Authorized. Remaining daily quota: ' + quota;
+  Logger.log('Relay authorized. MailApp remaining daily quota: ' + quota + '. Mailer: ' + (cfg.mailer || 'gmail'));
+  return 'Authorized. MailApp remaining daily quota: ' + quota + '. Re-run this after adding the Gmail scope.';
 }
 
 function json_(obj) {
@@ -59,7 +66,8 @@ function relayConfig_() {
   return {
     secret: pick('RELAY_SECRET'),
     root: pick('ROOT_FOLDER_ID'),
-    allowed: pick('ALLOWED_RECIPIENTS')
+    allowed: pick('ALLOWED_RECIPIENTS'),
+    mailer: (pick('RELAY_MAILER') || 'gmail').toLowerCase()
   };
 }
 
@@ -205,4 +213,67 @@ function email_(items, allowedList) {
     }
   }
   return { ok: true, results: results, quota: MailApp.getRemainingDailyQuota() };
+}
+
+function quotaMessage_(message) {
+  return /quota|rate|limit|too many|user-rate|429|daily/i.test(String(message || ''));
+}
+
+function headerSafe_(value) {
+  return String(value || '').replace(/[\r\n]/g, ' ').slice(0, 240);
+}
+
+/** MIME send through the Gmail advanced service. Counts against the account's Gmail limit. */
+function sendGmail_(to, subject, html, blob) {
+  var boundary = 'dp_' + Utilities.getUuid();
+  var name = headerSafe_(blob.getName() || 'payslip.pdf');
+  var mime = [
+    'To: ' + headerSafe_(to),
+    'Subject: ' + headerSafe_(subject),
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="' + boundary + '"',
+    '',
+    '--' + boundary,
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: 7bit',
+    '',
+    String(html || ''),
+    '',
+    '--' + boundary,
+    'Content-Type: application/pdf; name="' + name + '"',
+    'Content-Disposition: attachment; filename="' + name + '"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    Utilities.base64Encode(blob.getBytes()),
+    '',
+    '--' + boundary + '--'
+  ].join('\r\n');
+  var raw = Utilities.base64EncodeWebSafe(mime).replace(/=+$/, '');
+  Gmail.Users.Messages.send({ raw: raw }, 'me');
+}
+
+function sendFromDrive_(items, allowedList) {
+  var cfg = relayConfig_();
+  if (cfg.mailer === 'mailapp') return email_(items, allowedList);
+  var results = [];
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i] || {};
+    if (!recipientAllowed_(item.to, allowedList)) {
+      results.push({ ok: false, error: 'recipient not allowed' });
+      continue;
+    }
+    try {
+      if (!item.to) throw new Error('missing recipient');
+      if (!item.driveFileId) throw new Error('driveFileId is required');
+      var file = DriveApp.getFileById(item.driveFileId);
+      var blob = file.getBlob();
+      blob.setName(item.filename || file.getName() || 'payslip.pdf');
+      sendGmail_(item.to, item.subject || 'Salary slip', item.html || '<p>Salary slip attached.</p>', blob);
+      results.push({ ok: true, mailer: 'gmail' });
+    } catch (err) {
+      var message = String(err && err.message || err);
+      results.push({ ok: false, deferred: quotaMessage_(message), error: message });
+    }
+  }
+  return { ok: true, results: results, mailer: 'gmail' };
 }
