@@ -5,6 +5,7 @@
  *   WORKER_URL JOB_ID JOB_TOKEN SHARD SHARDS
  */
 import { renderPayslipPdf, pdfToBase64 } from '../pdf/slip.js';
+import { capReleaseCount, shouldStopAfterPage } from '../engine/runner.js';
 
 const base = String(process.env.WORKER_URL || '').replace(/\/$/, '');
 const jobId = process.env.JOB_ID;
@@ -66,6 +67,7 @@ async function main() {
   for (;;) {
     const page = await api('/api/jobs/' + jobId + '/shard?shard=' + shard + '&shards=' + shards + '&limit=15&skipDeferred=' + (skipDeferred ? '1' : '0'));
     if (!page.items || !page.items.length) break;
+    const outcomes = [];
     const rendered = new Map();
     const renderStart = Date.now();
     for (const item of page.items) {
@@ -90,6 +92,7 @@ async function main() {
           items: group.map((item) => ({ employeeId: item.employeeId, status: 'failed', lastError: 'Relay is not configured.' })),
         });
         stats.failed += group.length;
+        group.forEach(() => outcomes.push('failed'));
         continue;
       }
       const payload = group.map((item) => ({
@@ -104,9 +107,11 @@ async function main() {
         if (r.fileId) {
           stats.uploadCount++;
           item.driveFileId = r.fileId;
+          outcomes.push('uploaded');
           return { employeeId: item.employeeId, status: 'uploaded', driveFileId: r.fileId };
         }
         stats.failed++;
+        outcomes.push('failed');
         return { employeeId: item.employeeId, status: 'failed', lastError: r.error || 'Upload failed' };
       });
       await api('/api/jobs/' + jobId + '/items', { items: reported });
@@ -120,12 +125,12 @@ async function main() {
       const overCap = mailItems.slice(allowed.length);
       if (overCap.length) {
         skipDeferred = true;
+        overCap.forEach(() => outcomes.push('email_deferred'));
         await api('/api/jobs/' + jobId + '/items', {
           items: overCap.map((item) => ({ employeeId: item.employeeId, status: 'email_deferred', driveFileId: item.driveFileId, lastError: 'Test email cap reached.' })),
         });
         stats.deferred += overCap.length;
       }
-      let sent = 0;
       const emailStart = Date.now();
       if (allowed.length && relayCfg.relayUrl) {
         for (const group of chunks(allowed, 20)) {
@@ -141,32 +146,33 @@ async function main() {
           });
           const results = up.results || [];
           const reported = [];
-          let relayDeferred = 0;
           group.forEach((item, i) => {
             const r = results[i] || {};
             if (r.ok) {
-              sent++;
               stats.emailCount++;
+              outcomes.push('emailed');
               reported.push({ employeeId: item.employeeId, status: 'emailed', driveFileId: item.driveFileId });
             } else if (r.deferred) {
-              relayDeferred++;
               stats.deferred++;
+              outcomes.push('email_deferred');
               reported.push({ employeeId: item.employeeId, status: 'email_deferred', driveFileId: item.driveFileId, lastError: 'Mail quota exhausted.' });
             } else {
               stats.failed++;
+              outcomes.push('failed');
               reported.push({ employeeId: item.employeeId, status: 'failed', driveFileId: item.driveFileId, lastError: r.error || 'Email failed' });
             }
           });
-          if (relayDeferred) await api('/api/jobs/' + jobId + '/release-emails', { count: relayDeferred });
+          const release = capReleaseCount(results).release;
+          if (release) await api('/api/jobs/' + jobId + '/release-emails', { count: release });
           await api('/api/jobs/' + jobId + '/items', { items: reported });
           if (up.quota === 0) break;
         }
       }
       stats.emailMs += Date.now() - emailStart;
-      void sent;
     } else if (!page.sendEmail) {
       // Upload-only items are already marked uploaded.
     }
+    if (shouldStopAfterPage(outcomes)) break;
   }
 
   const total = Date.now() - t0;
@@ -177,6 +183,11 @@ async function main() {
   const line = 'Shard ' + shard + ' done in ' + total + ' ms. Render ' + stats.renderCount + ' slips in ' + stats.renderMs + ' ms (' + per + ' ms/slip). Upload ' + stats.uploadCount + ' in ' + stats.uploadMs + ' ms. Email ' + stats.emailCount + ' in ' + stats.emailMs + ' ms. Deferred ' + stats.deferred + ', failed ' + stats.failed + '.';
   console.log(line);
   await api('/api/jobs/' + jobId + '/logs', { shard, messages: [line] });
+  try {
+    await api('/api/jobs/' + jobId + '/finish', {});
+  } catch (err) {
+    if (!/not active/i.test(String(err && err.message))) throw err;
+  }
 }
 
 main().catch((err) => {

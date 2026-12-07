@@ -20,6 +20,7 @@ test('payslip PDF is a one-page A4 document using the month name', async () => {
     totals: { totalDays: 30, payableDays: 30, grossEarnings: 16476, totalDeductions: 1113, netPay: 15363, hold: 0, netPayable: 15363 },
   });
   assert.equal(slip.title, 'Salary Slip — November 2026');
+  assert.equal(slip.employee.dateOfJoining, '01-Apr-2024');
   assert.equal(slip.employee.esicIp, '');
   const bytes = await renderPayslipPdf(slip);
   assert.ok(bytes.length > 800);

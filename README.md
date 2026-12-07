@@ -67,10 +67,11 @@ Nothing in this repo is a live password, token, or folder id.
 ## Relay
 
 1. Create an Apps Script project owned by the consumer Gmail account that should send the mail.
-2. Paste `relay/Code.gs` and `relay/appsscript.json`.
-3. Script properties: `RELAY_SECRET` (long random string) and `ROOT_FOLDER_ID` (a Drive folder you own).
-4. Deploy as a web app: execute as **me**, access **anyone**.
-5. Put the `/exec` URL in `RELAY_URL` and the same secret in `RELAY_SECRET`.
+2. Paste `relay/Code.gs` and `relay/appsscript.json`. Copy `relay/Config.example.gs` to `relay/Config.gs` (that file is gitignored) if you cannot set Script Properties from clasp.
+3. Set `RELAY_SECRET` and `ROOT_FOLDER_ID`, either as Script Properties or in `RELAY_CONFIG`. Optional `ALLOWED_RECIPIENTS` is a comma-separated list; when it is set, mail to any other address is rejected.
+4. Run `authorizeRelay` once from the editor and accept the Drive and Mail consent screen.
+5. Deploy as a web app: execute as **me**, access **anyone**.
+6. Put the `/exec` URL in `RELAY_URL` and the same secret in `RELAY_SECRET`.
 
 `doPost` checks the secret in constant time. Actions:
 
@@ -110,7 +111,11 @@ JOB_ID=JOB-... JOB_TOKEN=... SHARD=0 SHARDS=4 \
 node scripts/shard.js
 ```
 
-The shard masks `JOB_TOKEN`, `RELAY_URL`, and `RELAY_SECRET` with `::add-mask::` when it runs in GitHub Actions. The relay secret is not a dispatch input; the runner reads it from the job API.
+The shard masks `JOB_TOKEN`, `RELAY_URL`, and `RELAY_SECRET` with `::add-mask::` when it runs in GitHub Actions. The relay secret is not a dispatch input; the runner reads it from the job API, and only while that job is still running.
+
+The job token lives for 30 minutes and is cleared when the last shard finishes the work. A value copied from the Actions run page cannot fetch the relay secret after that, or after the token expires. Retry issues a new token and resets items that have failed. A shard stops when a page of work all fails again, and a failed item is not offered again after 3 attempts. A test-mode send that fails outright returns its reserved slot to `TEST_EMAIL_CAP`, the same as a deferred send.
+
+An already-created D1 database grows `jobs.token_expires_at` and `jobs.finished_at` on the next job request. New databases get those columns from `schema.sql`.
 
 Reopen (type `REOPEN`) unlocks a finalized month and keeps payable days, hold, and miscellaneous items. **Generate / regenerate** on a draft resets payable days and hold and keeps miscellaneous items. List gross and detail gross are both `SUM(run_lines.gross)`, so they cannot drift apart.
 
@@ -127,7 +132,7 @@ Ported as pure functions in `engine/` (structure split, proration, miscellaneous
 - Exited statuses (Resigned, Terminated, Retired, Absconding, Deceased) are left out.
 - Slips say `November 2026`, not an ISO date. Net pay is in figures and in words. The ESIC IP line is always printed, blank when the employee has none. C-series heads are never on the slip.
 - Inactive masters are not offered on a new employee. An existing record still shows the old value as “(no longer in the list)”.
-- Rounding can leave computed CTC one rupee away from the input (for example CTC 25000 → 24999). That matches the original engine; it is not adjusted.
+- Rounding can leave gross plus employer cost up to 2 rupees away from the input CTC. The original engine warns only when the gap is greater than 2, and this app keeps that. CTC 25000 with PF and no ESIC computes to 24999. CTC 22000 with PF and ESIC (the synthetic DRM-010 case) computes to 21998.
 
 `npm test` runs the golden cases (the 50-employee full-month table and the worked scenarios) plus a regression test for each defect called out above.
 
