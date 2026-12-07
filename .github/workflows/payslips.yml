@@ -1,0 +1,52 @@
+name: payslips
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Payroll slip job id
+        required: true
+        type: string
+      job_token:
+        description: Per-job bearer token
+        required: true
+        type: string
+      worker_url:
+        description: Worker origin, no trailing path
+        required: true
+        type: string
+      shards:
+        description: How many shards to run (1-10)
+        required: true
+        default: "4"
+        type: string
+
+jobs:
+  slips:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    # Extra matrix rows stay skipped when fewer shards were requested.
+    if: ${{ fromJSON(matrix.shard) < fromJSON(inputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Hide the job token
+        run: echo "::add-mask::${{ inputs.job_token }}"
+      - name: Render, upload and email this shard
+        env:
+          WORKER_URL: ${{ inputs.worker_url }}
+          JOB_ID: ${{ inputs.job_id }}
+          JOB_TOKEN: ${{ inputs.job_token }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+          GITHUB_ACTIONS: "true"
+        run: node scripts/shard.js

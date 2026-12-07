@@ -1,0 +1,20 @@
+{
+  "name": "dream-payroll",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test engine/*.test.js pdf/*.test.js",
+    "build": "esbuild worker/src/index.js --bundle --format=esm --outfile=worker/dist/worker.js --target=es2022 --legal-comments=none",
+    "dev": "npm run build && wrangler dev --config worker/wrangler.toml --port 8787 --persist-to .wrangler/state"
+  },
+  "dependencies": {
+    "pdf-lib": "^1.17.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2",
+    "wrangler": "^3.99.0"
+  }
+}
