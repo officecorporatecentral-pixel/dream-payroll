@@ -9,7 +9,7 @@ import {
   reserveAllowance, runId, sessionMinutes, shardOf, sumYtd, fyFor, priorRunIds,
   validateConfig, validateEmployee, validatePaste, validateStructureRows,
   MAX_ITEM_ATTEMPTS, attemptsExhausted, jobAccess, jobItemsAuth, planJobQueue, relaySecretAllowed,
-  tokenExpiresAt,
+  tokenExpiresAt, isD1WriteLimit, shouldWriteSetting,
 } from '../../engine/index.js';
 import { IMPORT_HEADERS, csvObjects, recordToEmployee } from '../../engine/csv.js';
 import { payslipStatus, pumpRequest, retryEmail, retryGenerate, startEmail, startGenerate } from './pipeline.js';
@@ -124,23 +124,36 @@ async function setting(db, key, dflt = '') {
   return row ? row.value : dflt;
 }
 async function putSetting(db, key, value) {
-  await db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .bind(key, String(value)).run();
+  const next = String(value);
+  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
+  if (!shouldWriteSetting(row ? row.value : null, next)) return;
+  await db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE settings.value != excluded.value`)
+    .bind(key, next).run();
+}
+
+async function rememberAdmin(env, salt, hash) {
+  isolate.marker = await sha256(env.ADMIN_PASSWORD || '');
+  isolate.salt = salt;
+  isolate.hash = hash;
 }
 
 async function expectedAdminHash(env) {
   const marker = await sha256(env.ADMIN_PASSWORD || '');
   if (isolate.marker === marker && isolate.hash) return isolate;
   let salt = await setting(env.DB, 'admin_pw_salt', '');
+  const stored = await setting(env.DB, 'admin_pw_hash', '');
   if (!salt) {
     salt = randomToken();
-    await putSetting(env.DB, 'admin_pw_salt', salt);
+    try { await putSetting(env.DB, 'admin_pw_salt', salt); }
+    catch (err) { if (!isD1WriteLimit(err)) throw err; }
   }
   const hash = await pbkdf2Hex(env.ADMIN_PASSWORD, salt);
-  await putSetting(env.DB, 'admin_pw_hash', hash);
-  isolate.marker = marker;
-  isolate.salt = salt;
-  isolate.hash = hash;
+  if (shouldWriteSetting(stored || null, hash)) {
+    try { await putSetting(env.DB, 'admin_pw_hash', hash); }
+    catch (err) { if (!isD1WriteLimit(err)) throw err; }
+  }
+  await rememberAdmin(env, salt, hash);
   return isolate;
 }
 
@@ -159,17 +172,32 @@ async function login(request, env) {
   if (!ok) {
     const fails = (guard ? Number(guard.fails) : 0) + 1;
     const locked = fails >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : '';
-    await env.DB.prepare('UPDATE login_guard SET fails = ?, locked_until = ? WHERE id = 1')
-      .bind(locked ? 0 : fails, locked).run();
+    try {
+      await env.DB.prepare('UPDATE login_guard SET fails = ?, locked_until = ? WHERE id = 1 AND (fails != ? OR locked_until != ?)')
+        .bind(locked ? 0 : fails, locked, locked ? 0 : fails, locked).run();
+    } catch (err) {
+      if (!isD1WriteLimit(err)) throw err;
+    }
     return json({ ok: false, message: 'Sign-in failed.' }, 401);
   }
-  await env.DB.prepare('UPDATE login_guard SET fails = 0, locked_until = \'\' WHERE id = 1').run();
+  try {
+    await env.DB.prepare("UPDATE login_guard SET fails = 0, locked_until = '' WHERE id = 1 AND (fails != 0 OR locked_until != '')").run();
+  } catch (err) {
+    if (!isD1WriteLimit(err)) throw err;
+  }
   const mins = sessionMinutes(await setting(env.DB, 'SESSION_TIMEOUT_MINUTES', '60'));
   const token = randomToken();
   const exp = new Date(Date.now() + mins * 60 * 1000).toISOString();
   await env.DB.prepare('INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)')
     .bind(await sessionHash(token, env), nowIso(), exp).run();
-  await env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(nowIso()).run();
+  const stale = await env.DB.prepare('SELECT COUNT(*) AS n FROM sessions WHERE expires_at < ?').bind(nowIso()).first();
+  if (Number(stale?.n) > 0) {
+    try {
+      await env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(nowIso()).run();
+    } catch (err) {
+      if (!isD1WriteLimit(err)) throw err;
+    }
+  }
   return json({ ok: true, username: 'admin', minutes: mins }, 200, {
     'set-cookie': sessionCookie(token, mins * 60, secureRequest(request)),
   });
@@ -196,7 +224,6 @@ async function requireSession(request, env) {
   if (!token) throw bad(401, 'Your session has ended. Sign in again.', { code: 'SESSION_EXPIRED' });
   const row = await env.DB.prepare('SELECT expires_at FROM sessions WHERE token_hash = ?').bind(await sessionHash(token, env)).first();
   if (!row || row.expires_at < nowIso()) {
-    if (row) await env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(await sessionHash(token, env)).run();
     throw bad(401, 'Your session has ended. Sign in again.', { code: 'SESSION_EXPIRED' });
   }
   return true;
