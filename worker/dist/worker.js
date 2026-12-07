@@ -1466,6 +1466,29 @@ function utcDay(nowIso3) {
   return d.toISOString().slice(0, 10);
 }
 
+// engine/d1budget.js
+var WRITE_LIMIT_MESSAGE = "Free database daily write limit reached; resets 05:30 IST";
+var COUNTER_BATCH = 10;
+function isD1WriteLimit(err) {
+  const msg = String(err && err.message != null ? err.message : err || "");
+  return /daily row write limit/i.test(msg);
+}
+function shouldWriteSetting(current, next) {
+  if (current == null) return true;
+  return String(current) !== String(next);
+}
+function cronActions(s) {
+  const actions = [];
+  if ((s.stuckRetry || 0) > 0) actions.push("reset-stuck");
+  if ((s.stuckExhausted || 0) > 0) actions.push("fail-stuck");
+  if ((s.deferredDue || 0) > 0) actions.push("resume-deferred");
+  if ((s.reopenJobs || 0) > 0) actions.push("reopen-jobs");
+  const alive = (s.recent || 0) > 0 || (s.freshWorking || 0) > 0;
+  if (!alive && (s.inflight || 0) > 0) actions.push("clear-inflight");
+  if (!alive && (s.dailySent || 0) > (s.emailedToday || 0)) actions.push("refund-daily");
+  return actions;
+}
+
 // engine/csv.js
 function parseCsv(text) {
   const rows = [];
@@ -1620,16 +1643,28 @@ async function setting(db, key, dflt = "") {
 var schemaReady = false;
 async function ensurePipelineSchema(db) {
   if (schemaReady) return;
-  await db.prepare(`CREATE TABLE IF NOT EXISTS pipeline_slots (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    inflight INTEGER NOT NULL DEFAULT 0
-  )`).run();
-  await db.prepare("INSERT OR IGNORE INTO pipeline_slots (id, inflight) VALUES (1, 0)").run();
-  await db.prepare(`CREATE TABLE IF NOT EXISTS email_daily (
-    day TEXT PRIMARY KEY,
-    sent INTEGER NOT NULL DEFAULT 0
-  )`).run();
-  await db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('EMAIL_DAILY_LIMIT', '500')").run();
+  const tables = await db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('pipeline_slots', 'email_daily')"
+  ).all();
+  const have = new Set((tables.results || []).map((r) => r.name));
+  if (!have.has("pipeline_slots")) {
+    await db.prepare(`CREATE TABLE pipeline_slots (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      inflight INTEGER NOT NULL DEFAULT 0
+    )`).run();
+  }
+  const slot = await db.prepare("SELECT id FROM pipeline_slots WHERE id = 1").first();
+  if (!slot) await db.prepare("INSERT INTO pipeline_slots (id, inflight) VALUES (1, 0)").run();
+  if (!have.has("email_daily")) {
+    await db.prepare(`CREATE TABLE email_daily (
+      day TEXT PRIMARY KEY,
+      sent INTEGER NOT NULL DEFAULT 0
+    )`).run();
+  }
+  const limitRow = await db.prepare("SELECT key FROM settings WHERE key = 'EMAIL_DAILY_LIMIT'").first();
+  if (!limitRow) {
+    await db.prepare("INSERT INTO settings (key, value) VALUES ('EMAIL_DAILY_LIMIT', '500')").run();
+  }
   const cols = await db.prepare("PRAGMA table_info(job_items)").all();
   const names = new Set((cols.results || []).map((c) => c.name));
   if (!names.has("deferred_until")) {
@@ -1660,7 +1695,7 @@ async function acquire(db) {
   return !!res.meta?.changes;
 }
 async function release(db) {
-  await db.prepare("UPDATE pipeline_slots SET inflight = MAX(0, inflight - 1) WHERE id = 1").run();
+  await db.prepare("UPDATE pipeline_slots SET inflight = MAX(0, inflight - 1) WHERE id = 1 AND inflight > 0").run();
 }
 async function payslipStatus(db, runId2) {
   await ensurePipelineSchema(db);
@@ -1930,13 +1965,14 @@ async function stillOpen(db, jobId) {
 async function mark(db, id, status, extra) {
   const ts = nowIso();
   await db.prepare(`UPDATE job_items SET status = ?, last_error = ?, drive_file_id = COALESCE(NULLIF(?, ''), drive_file_id),
-    deferred_until = ?, updated_at = ? WHERE id = ?`).bind(
+    deferred_until = ?, updated_at = ? WHERE id = ? AND status != ?`).bind(
     status,
     extra.error || "",
     extra.driveFileId || "",
     extra.deferredUntil || "",
     ts,
-    id
+    id,
+    status
   ).run();
 }
 async function renderOne(env, job, item) {
@@ -2010,29 +2046,89 @@ async function renderOne(env, job, item) {
   }
   await mark(db, item.id, "failed", { error: result.error || "Upload failed" });
 }
-async function reserveTest(db) {
-  const cap = Number(await setting(db, "TEST_EMAIL_CAP", "100"));
-  const row = await db.prepare("SELECT test_sent FROM email_counter WHERE id = 1").first();
-  if (allowance(Number(row?.test_sent) || 0, cap, 1) < 1) return false;
-  const res = await db.prepare(
-    "UPDATE email_counter SET test_sent = test_sent + 1 WHERE id = 1 AND test_sent + 1 <= ?"
-  ).bind(cap).run();
-  return !!res.meta?.changes;
+async function grant(db, sql, want, roomSql, roomBinds, limit) {
+  const n = Math.max(1, Math.min(want, COUNTER_BATCH));
+  let res = await db.prepare(sql).bind(n, ...roomBinds, n, limit).run();
+  if (res.meta?.changes) return n;
+  const row = await db.prepare(roomSql).bind(...roomBinds).first();
+  const room = allowance(row?.sent ?? row?.test_sent, limit, n);
+  if (room < 1) return 0;
+  res = await db.prepare(sql).bind(room, ...roomBinds, room, limit).run();
+  return res.meta?.changes ? room : 0;
 }
-async function releaseTest(db) {
-  await db.prepare("UPDATE email_counter SET test_sent = MAX(0, test_sent - 1) WHERE id = 1").run();
-}
-async function reserveDaily(db, limit) {
+async function takeDaily(db, budget, limit) {
+  if ((budget.dailyLeft || 0) > 0) {
+    budget.dailyLeft -= 1;
+    return true;
+  }
   const day = utcDay(nowIso());
-  await db.prepare("INSERT INTO email_daily (day, sent) VALUES (?, 0) ON CONFLICT(day) DO NOTHING").bind(day).run();
-  const res = await db.prepare("UPDATE email_daily SET sent = sent + 1 WHERE day = ? AND sent < ?").bind(day, limit).run();
-  return !!res.meta?.changes;
+  const existing = await db.prepare("SELECT sent FROM email_daily WHERE day = ?").bind(day).first();
+  if (!existing) {
+    try {
+      await db.prepare("INSERT INTO email_daily (day, sent) VALUES (?, 0)").bind(day).run();
+    } catch (err) {
+      if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
+    }
+  }
+  const got = await grant(
+    db,
+    "UPDATE email_daily SET sent = sent + ? WHERE day = ? AND sent + ? <= ?",
+    COUNTER_BATCH,
+    "SELECT sent FROM email_daily WHERE day = ?",
+    [day],
+    limit
+  );
+  if (!got) return false;
+  budget.dailyLeft = got - 1;
+  return true;
 }
-async function releaseDaily(db) {
-  const day = utcDay(nowIso());
-  await db.prepare("UPDATE email_daily SET sent = MAX(0, sent - 1) WHERE day = ?").bind(day).run();
+async function takeTest(db, budget, cap) {
+  if ((budget.testLeft || 0) > 0) {
+    budget.testLeft -= 1;
+    return true;
+  }
+  const got = await grant(
+    db,
+    "UPDATE email_counter SET test_sent = test_sent + ? WHERE id = 1 AND test_sent + ? <= ?",
+    COUNTER_BATCH,
+    "SELECT test_sent FROM email_counter WHERE id = 1",
+    [],
+    cap
+  );
+  if (!got) return false;
+  budget.testLeft = got - 1;
+  return true;
 }
-async function sendOne(env, item) {
+async function refundLeftovers(db, budget) {
+  if ((budget.dailyLeft || 0) > 0) {
+    await db.prepare("UPDATE email_daily SET sent = MAX(0, sent - ?) WHERE day = ? AND sent > 0").bind(budget.dailyLeft, utcDay(nowIso())).run();
+    budget.dailyLeft = 0;
+  }
+  if ((budget.testLeft || 0) > 0) {
+    await db.prepare("UPDATE email_counter SET test_sent = MAX(0, test_sent - ?) WHERE id = 1 AND test_sent > 0").bind(budget.testLeft).run();
+    budget.testLeft = 0;
+  }
+}
+async function deferOpen(db, jobId, error) {
+  await db.prepare(`UPDATE job_items SET status = 'email_deferred',
+      attempts = CASE WHEN status = 'working' THEN MAX(0, attempts - 1) ELSE attempts END,
+      last_error = ?, deferred_until = ?, updated_at = ?
+    WHERE job_id = ? AND status IN ('pending', 'working') AND status != 'email_deferred'`).bind(
+    error,
+    nextUtcDay(nowIso()),
+    nowIso(),
+    jobId
+  ).run();
+}
+async function failOpen(db, jobId, error) {
+  await db.prepare(`UPDATE job_items SET status = 'failed', attempts = 3, last_error = ?, updated_at = ?
+    WHERE job_id = ? AND status IN ('pending', 'working') AND status != 'failed'`).bind(
+    error,
+    nowIso(),
+    jobId
+  ).run();
+}
+async function sendOne(env, item, budget) {
   const db = env.DB;
   const line = await db.prepare("SELECT * FROM run_lines WHERE run_id = ? AND employee_id = ?").bind(item.run_id, item.employee_id).first();
   const run = await db.prepare("SELECT period, run_id FROM runs WHERE run_id = ?").bind(item.run_id).first();
@@ -2041,28 +2137,16 @@ async function sendOne(env, item) {
   const to = emailRecipient({ mode, testEmail, employeeEmail: line?.email || "" });
   if (!to) {
     await mark(db, item.id, "failed", { error: "No email address." });
-    return;
+    return "failed";
   }
   const dailyLimit = Number(await setting(db, "EMAIL_DAILY_LIMIT", "500")) || 500;
-  let tookTest = false;
-  let tookDaily = false;
   if (mode !== "production") {
-    tookTest = await reserveTest(db);
-    if (!tookTest) {
-      await mark(db, item.id, "failed", { error: "Test email cap reached." });
-      return;
-    }
+    const cap = Number(await setting(db, "TEST_EMAIL_CAP", "100"));
+    if (!await takeTest(db, budget, cap)) return "stop-test";
   }
-  tookDaily = await reserveDaily(db, dailyLimit);
-  if (!tookDaily) {
-    if (tookTest) await releaseTest(db);
-    await db.prepare(`UPDATE job_items SET status = 'email_deferred', attempts = MAX(0, attempts - 1),
-      last_error = 'Daily send limit reached.', deferred_until = ?, updated_at = ? WHERE id = ?`).bind(
-      nextUtcDay(nowIso()),
-      nowIso(),
-      item.id
-    ).run();
-    return;
+  if (!await takeDaily(db, budget, dailyLimit)) {
+    if (mode !== "production" && budget.testLeft != null) budget.testLeft += 1;
+    return "stop-daily";
   }
   const fileName = payslipFileName(item.employee_id, line?.name || item.employee_id, item.run_id);
   let data = {};
@@ -2089,25 +2173,18 @@ async function sendOne(env, item) {
   const result = (data.results || [])[0] || { ok: false, error: "Email failed" };
   if (result.ok) {
     await mark(db, item.id, "emailed", { driveFileId: item.drive_file_id });
-    return;
+    return "sent";
   }
-  if (tookTest) await releaseTest(db);
-  await releaseDaily(db);
-  if (result.deferred || isQuotaError(result.error)) {
-    await db.prepare(`UPDATE job_items SET status = 'email_deferred', attempts = MAX(0, attempts - 1),
-      last_error = ?, deferred_until = ?, updated_at = ? WHERE id = ?`).bind(
-      result.error || "Gmail quota",
-      nextUtcDay(nowIso()),
-      nowIso(),
-      item.id
-    ).run();
-    return;
-  }
+  budget.dailyLeft = (budget.dailyLeft || 0) + 1;
+  if (mode !== "production") budget.testLeft = (budget.testLeft || 0) + 1;
+  if (result.deferred || isQuotaError(result.error)) return "stop-quota";
   await mark(db, item.id, "failed", { error: result.error || "Email failed", driveFileId: item.drive_file_id });
+  return "failed";
 }
-async function processItem(env, job, item) {
-  if (item.kind === "email") await sendOne(env, item);
-  else await renderOne(env, job, item);
+async function processItem(env, job, item, budget) {
+  if (item.kind === "email") return sendOne(env, item, budget);
+  await renderOne(env, job, item);
+  return "rendered";
 }
 async function pumpRequest(request, env, ctx) {
   await ensurePipelineSchema(env.DB);
@@ -2123,35 +2200,73 @@ async function pumpRequest(request, env, ctx) {
   const job = await env.DB.prepare("SELECT * FROM jobs WHERE job_id = ?").bind(jobId).first();
   if (!job) return Response.json({ ok: true, idle: true });
   if (job.status === "done" && !await hasMore(env.DB, jobId)) return Response.json({ ok: true, idle: true });
-  const slot = await acquire(env.DB);
-  if (!slot) return Response.json({ ok: true, busy: true });
+  const held = body.held === true;
+  let owns = held;
+  if (!held) {
+    owns = await acquire(env.DB);
+    if (!owns) return Response.json({ ok: true, busy: true });
+  }
+  const budget = {
+    dailyLeft: body.dailyLeft == null ? null : Number(body.dailyLeft),
+    testLeft: body.testLeft == null ? null : Number(body.testLeft)
+  };
   let more = false;
   try {
+    let stop = false;
     for (let n = 0; n < SLIPS_PER_INVOCATION; n++) {
       const item = await claim(env.DB, jobId);
       if (!item) break;
       try {
-        await processItem(env, job, item);
+        const outcome = await processItem(env, job, item, budget);
+        if (outcome === "stop-test") {
+          await failOpen(env.DB, jobId, "Test email cap reached.");
+          stop = true;
+        } else if (outcome === "stop-daily") {
+          await deferOpen(env.DB, jobId, "Daily send limit reached.");
+          stop = true;
+        } else if (outcome === "stop-quota") {
+          await deferOpen(env.DB, jobId, "Gmail quota");
+          stop = true;
+        }
       } catch (err) {
+        if (isD1WriteLimit(err)) throw err;
         await mark(env.DB, item.id, "failed", { error: String(err && err.message || err).slice(0, 300) });
       }
     }
-    more = await hasMore(env.DB, jobId);
-    if (!await stillOpen(env.DB, jobId)) {
+    more = stop ? false : await hasMore(env.DB, jobId);
+    if (!more && !await stillOpen(env.DB, jobId)) {
       const ts = nowIso();
       await env.DB.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ?
         WHERE job_id = ? AND status != 'done'`).bind(ts, ts, jobId).run();
     }
   } finally {
-    await release(env.DB);
+    if (!more) {
+      try {
+        await refundLeftovers(env.DB, budget);
+      } catch (err) {
+        if (!isD1WriteLimit(err)) throw err;
+      }
+      if (owns) {
+        try {
+          await release(env.DB);
+        } catch (err) {
+          if (!isD1WriteLimit(err)) throw err;
+        }
+      }
+    }
   }
   if (more && ctx) {
     const origin = job.worker_origin || originOf(null, env);
     const token = await pumpHeader(env, jobId);
+    const next = { jobId, held: true };
+    if (job.kind === "email") {
+      if (budget.dailyLeft != null) next.dailyLeft = budget.dailyLeft;
+      if (budget.testLeft != null) next.testLeft = budget.testLeft;
+    }
     ctx.waitUntil(fetch(origin.replace(/\/$/, "") + "/api/internal/pump", {
       method: "POST",
       headers: { "content-type": "application/json", "x-pump-token": token },
-      body: JSON.stringify({ jobId })
+      body: JSON.stringify(next)
     }).catch(() => {
     }));
   }
@@ -2162,20 +2277,74 @@ async function resumePipelines(env, ctx) {
   await ensurePipelineSchema(db);
   const cutoff = new Date(Date.now() - 12e4).toISOString();
   const now = nowIso();
-  await db.prepare(`UPDATE job_items SET status = 'pending', updated_at = ?
-    WHERE status = 'working' AND updated_at < ? AND attempts < 3`).bind(now, cutoff).run();
-  await db.prepare(`UPDATE job_items SET status = 'failed', last_error = 'Timed out.', updated_at = ?
-    WHERE status = 'working' AND updated_at < ? AND attempts >= 3`).bind(now, cutoff).run();
-  await db.prepare(`UPDATE job_items SET status = 'pending', updated_at = ?
-    WHERE kind = 'email' AND status = 'email_deferred' AND deferred_until != '' AND deferred_until <= ?`).bind(now, now).run();
-  const due = await db.prepare(`SELECT DISTINCT job_id FROM job_items
-    WHERE status IN ('pending', 'failed') AND attempts < 3`).all();
-  for (const row of due.results || []) {
-    await db.prepare(`UPDATE jobs SET status = 'running', updated_at = ? WHERE job_id = ? AND status = 'done'`).bind(now, row.job_id).run();
+  const day = utcDay(now);
+  const counts = await db.prepare(`SELECT
+      SUM(CASE WHEN status = 'working' AND updated_at < ? AND attempts < 3 THEN 1 ELSE 0 END) AS stuck_retry,
+      SUM(CASE WHEN status = 'working' AND updated_at < ? AND attempts >= 3 THEN 1 ELSE 0 END) AS stuck_exhausted,
+      SUM(CASE WHEN status = 'working' AND updated_at >= ? THEN 1 ELSE 0 END) AS fresh_working,
+      SUM(CASE WHEN kind = 'email' AND status = 'email_deferred' AND deferred_until != '' AND deferred_until <= ? THEN 1 ELSE 0 END) AS deferred_due,
+      SUM(CASE WHEN status IN ('pending', 'failed') AND attempts < 3 THEN 1 ELSE 0 END) AS runnable,
+      SUM(CASE WHEN updated_at >= ? THEN 1 ELSE 0 END) AS recent
+    FROM job_items`).bind(cutoff, cutoff, cutoff, now, cutoff).first();
+  const running = await db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status = 'running'").first();
+  const slot = await db.prepare("SELECT inflight FROM pipeline_slots WHERE id = 1").first();
+  const daily = await db.prepare("SELECT sent FROM email_daily WHERE day = ?").bind(day).first();
+  const runnable = Number(counts?.runnable) || 0;
+  const runningN = Number(running?.n) || 0;
+  const fresh = Number(counts?.fresh_working) || 0;
+  const recent = Number(counts?.recent) || 0;
+  let reopenJobs = 0;
+  if (runnable > 0) {
+    const done = await db.prepare(`SELECT COUNT(*) AS n FROM jobs j WHERE j.status = 'done' AND EXISTS (
+        SELECT 1 FROM job_items i WHERE i.job_id = j.job_id AND i.status IN ('pending', 'failed') AND i.attempts < 3
+      )`).first();
+    reopenJobs = Number(done?.n) || 0;
   }
-  await db.prepare(`UPDATE pipeline_slots SET inflight = (
-    SELECT COUNT(*) FROM job_items WHERE status = 'working' AND updated_at >= ?
-  ) WHERE id = 1`).bind(cutoff).run();
+  let emailedToday = 0;
+  if (daily && !recent && !fresh && Number(daily.sent) > 0) {
+    const sentRows = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
+      WHERE kind = 'email' AND status = 'emailed' AND updated_at >= ?`).bind(day).first();
+    emailedToday = Number(sentRows?.n) || 0;
+  }
+  const actions = new Set(cronActions({
+    stuckRetry: Number(counts?.stuck_retry) || 0,
+    stuckExhausted: Number(counts?.stuck_exhausted) || 0,
+    deferredDue: Number(counts?.deferred_due) || 0,
+    reopenJobs,
+    running: runningN,
+    freshWorking: fresh,
+    recent,
+    inflight: Number(slot?.inflight) || 0,
+    dailySent: Number(daily?.sent) || 0,
+    emailedToday
+  }));
+  if (!actions.size && !runnable) return { ok: true, started: 0, writes: 0 };
+  if (actions.has("reset-stuck")) {
+    await db.prepare(`UPDATE job_items SET status = 'pending', updated_at = ?
+      WHERE status = 'working' AND updated_at < ? AND attempts < 3 AND status != 'pending'`).bind(now, cutoff).run();
+  }
+  if (actions.has("fail-stuck")) {
+    await db.prepare(`UPDATE job_items SET status = 'failed', last_error = 'Timed out.', updated_at = ?
+      WHERE status = 'working' AND updated_at < ? AND attempts >= 3 AND status != 'failed'`).bind(now, cutoff).run();
+  }
+  if (actions.has("resume-deferred")) {
+    await db.prepare(`UPDATE job_items SET status = 'pending', updated_at = ?
+      WHERE kind = 'email' AND status = 'email_deferred' AND deferred_until != '' AND deferred_until <= ? AND status != 'pending'`).bind(now, now).run();
+  }
+  if (actions.has("reopen-jobs")) {
+    const due = await db.prepare(`SELECT job_id FROM jobs j WHERE j.status = 'done' AND EXISTS (
+        SELECT 1 FROM job_items i WHERE i.job_id = j.job_id AND i.status IN ('pending', 'failed') AND i.attempts < 3
+      )`).all();
+    for (const row of due.results || []) {
+      await db.prepare(`UPDATE jobs SET status = 'running', updated_at = ? WHERE job_id = ? AND status != 'running'`).bind(now, row.job_id).run();
+    }
+  }
+  if (actions.has("clear-inflight")) {
+    await db.prepare("UPDATE pipeline_slots SET inflight = 0 WHERE id = 1 AND inflight != 0").run();
+  }
+  if (actions.has("refund-daily")) {
+    await db.prepare("UPDATE email_daily SET sent = ? WHERE day = ? AND sent != ?").bind(emailedToday, day, emailedToday).run();
+  }
   const jobs = await db.prepare(`SELECT DISTINCT j.job_id, j.worker_origin FROM jobs j
     JOIN job_items i ON i.job_id = j.job_id
     WHERE j.status = 'running' AND i.status IN ('pending', 'failed') AND i.attempts < 3`).all();
@@ -2184,7 +2353,7 @@ async function resumePipelines(env, ctx) {
     const origin = job.worker_origin || env.WORKER_PUBLIC_URL || PUBLIC_ORIGIN;
     started += await kick(env, ctx, job.job_id, origin);
   }
-  return { ok: true, started };
+  return { ok: true, started, writes: actions.size };
 }
 
 // worker/src/app.js
@@ -2305,21 +2474,39 @@ async function setting2(db, key, dflt = "") {
   return row ? row.value : dflt;
 }
 async function putSetting(db, key, value) {
-  await db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, String(value)).run();
+  const next = String(value);
+  const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
+  if (!shouldWriteSetting(row ? row.value : null, next)) return;
+  await db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE settings.value != excluded.value`).bind(key, next).run();
+}
+async function rememberAdmin(env, salt, hash) {
+  isolate.marker = await sha2562(env.ADMIN_PASSWORD || "");
+  isolate.salt = salt;
+  isolate.hash = hash;
 }
 async function expectedAdminHash(env) {
   const marker = await sha2562(env.ADMIN_PASSWORD || "");
   if (isolate.marker === marker && isolate.hash) return isolate;
   let salt = await setting2(env.DB, "admin_pw_salt", "");
+  const stored = await setting2(env.DB, "admin_pw_hash", "");
   if (!salt) {
     salt = randomToken();
-    await putSetting(env.DB, "admin_pw_salt", salt);
+    try {
+      await putSetting(env.DB, "admin_pw_salt", salt);
+    } catch (err) {
+      if (!isD1WriteLimit(err)) throw err;
+    }
   }
   const hash = await pbkdf2Hex(env.ADMIN_PASSWORD, salt);
-  await putSetting(env.DB, "admin_pw_hash", hash);
-  isolate.marker = marker;
-  isolate.salt = salt;
-  isolate.hash = hash;
+  if (shouldWriteSetting(stored || null, hash)) {
+    try {
+      await putSetting(env.DB, "admin_pw_hash", hash);
+    } catch (err) {
+      if (!isD1WriteLimit(err)) throw err;
+    }
+  }
+  await rememberAdmin(env, salt, hash);
   return isolate;
 }
 async function login(request, env) {
@@ -2337,15 +2524,30 @@ async function login(request, env) {
   if (!ok) {
     const fails = (guard ? Number(guard.fails) : 0) + 1;
     const locked = fails >= 5 ? new Date(Date.now() + 15 * 60 * 1e3).toISOString() : "";
-    await env.DB.prepare("UPDATE login_guard SET fails = ?, locked_until = ? WHERE id = 1").bind(locked ? 0 : fails, locked).run();
+    try {
+      await env.DB.prepare("UPDATE login_guard SET fails = ?, locked_until = ? WHERE id = 1 AND (fails != ? OR locked_until != ?)").bind(locked ? 0 : fails, locked, locked ? 0 : fails, locked).run();
+    } catch (err) {
+      if (!isD1WriteLimit(err)) throw err;
+    }
     return json({ ok: false, message: "Sign-in failed." }, 401);
   }
-  await env.DB.prepare("UPDATE login_guard SET fails = 0, locked_until = '' WHERE id = 1").run();
+  try {
+    await env.DB.prepare("UPDATE login_guard SET fails = 0, locked_until = '' WHERE id = 1 AND (fails != 0 OR locked_until != '')").run();
+  } catch (err) {
+    if (!isD1WriteLimit(err)) throw err;
+  }
   const mins = sessionMinutes(await setting2(env.DB, "SESSION_TIMEOUT_MINUTES", "60"));
   const token = randomToken();
   const exp = new Date(Date.now() + mins * 60 * 1e3).toISOString();
   await env.DB.prepare("INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)").bind(await sessionHash(token, env), nowIso2(), exp).run();
-  await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(nowIso2()).run();
+  const stale = await env.DB.prepare("SELECT COUNT(*) AS n FROM sessions WHERE expires_at < ?").bind(nowIso2()).first();
+  if (Number(stale?.n) > 0) {
+    try {
+      await env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(nowIso2()).run();
+    } catch (err) {
+      if (!isD1WriteLimit(err)) throw err;
+    }
+  }
   return json({ ok: true, username: "admin", minutes: mins }, 200, {
     "set-cookie": sessionCookie(token, mins * 60, secureRequest(request))
   });
@@ -2369,7 +2571,6 @@ async function requireSession(request, env) {
   if (!token) throw bad2(401, "Your session has ended. Sign in again.", { code: "SESSION_EXPIRED" });
   const row = await env.DB.prepare("SELECT expires_at FROM sessions WHERE token_hash = ?").bind(await sessionHash(token, env)).first();
   if (!row || row.expires_at < nowIso2()) {
-    if (row) await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sessionHash(token, env)).run();
     throw bad2(401, "Your session has ended. Sign in again.", { code: "SESSION_EXPIRED" });
   }
   return true;
@@ -4953,6 +5154,12 @@ api('/api/me').then(() => { $('#login').hidden = true; $('#app').hidden = false;
 }
 
 // worker/src/index.js
+function errorBody(err) {
+  if (isD1WriteLimit(err)) return { status: 503, message: WRITE_LIMIT_MESSAGE };
+  const status = err.status || 500;
+  const message = status === 500 ? "Something went wrong." : err.message;
+  return { status, message };
+}
 var index_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -4971,15 +5178,17 @@ var index_default = {
     try {
       return await handle(request, env, ctx);
     } catch (err) {
-      const status = err.status || 500;
-      const body = { ok: false, message: status === 500 ? "Something went wrong." : err.message };
+      const mapped = errorBody(err);
+      const body = { ok: false, message: mapped.message };
       if (err.extra) Object.assign(body, err.extra);
-      if (status === 500) console.error(err.stack || err.message);
-      return Response.json(body, { status });
+      if (mapped.status === 500) console.error(err.stack || err.message);
+      return Response.json(body, { status: mapped.status });
     }
   },
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(resumePipelines(env, ctx));
+    ctx.waitUntil(resumePipelines(env, ctx).catch((err) => {
+      if (!isD1WriteLimit(err)) console.error(err && err.stack || err);
+    }));
   }
 };
 export {

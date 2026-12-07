@@ -1,6 +1,14 @@
 import { handle } from './app.js';
 import { page } from './ui.js';
 import { resumePipelines } from './pipeline.js';
+import { WRITE_LIMIT_MESSAGE, isD1WriteLimit } from '../../engine/d1budget.js';
+
+function errorBody(err) {
+  if (isD1WriteLimit(err)) return { status: 503, message: WRITE_LIMIT_MESSAGE };
+  const status = err.status || 500;
+  const message = status === 500 ? 'Something went wrong.' : err.message;
+  return { status, message };
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -20,14 +28,16 @@ export default {
     try {
       return await handle(request, env, ctx);
     } catch (err) {
-      const status = err.status || 500;
-      const body = { ok: false, message: status === 500 ? 'Something went wrong.' : err.message };
+      const mapped = errorBody(err);
+      const body = { ok: false, message: mapped.message };
       if (err.extra) Object.assign(body, err.extra);
-      if (status === 500) console.error(err.stack || err.message);
-      return Response.json(body, { status });
+      if (mapped.status === 500) console.error(err.stack || err.message);
+      return Response.json(body, { status: mapped.status });
     }
   },
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(resumePipelines(env, ctx));
+    ctx.waitUntil(resumePipelines(env, ctx).catch((err) => {
+      if (!isD1WriteLimit(err)) console.error(err && err.stack || err);
+    }));
   },
 };

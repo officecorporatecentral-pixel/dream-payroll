@@ -189,7 +189,7 @@ node scripts/e2e.js
 | Queues Free | 10,000 operations / day | Not used. See Architecture. |
 | Workflows Free | 3,000 steps / day, still 10 ms CPU per step | Not used. See Architecture. |
 | Cron | counts as a request | `* * * * *` on `dream-payroll` only. |
-| D1 Free | 5 million reads / day, 100,000 writes / day, 500 MB | Batched statements. One line plus its register rows per employee. |
+| D1 Free | 5 million reads / day, 100,000 writes / day, reset 00:00 UTC (05:30 IST) | Login and the schema check do not write when nothing changed. An idle cron minute writes 0 rows. A write-limit error is shown as “Free database daily write limit reached; resets 05:30 IST” and the job stays resumable. |
 | GitHub Actions | 2,000 minutes / month on a public repo | Optional fallback only. |
 | Gmail send | about 500 recipients / day on consumer Gmail | `sendFromDrive` via the advanced service. `EMAIL_DAILY_LIMIT` defaults to 500. Quota leftovers are `email_deferred` until the next UTC day. |
 | MailApp | about 100 recipients / day | Used only when `RELAY_MAILER` is `mailapp`, and by the Actions fallback `email` action. |
