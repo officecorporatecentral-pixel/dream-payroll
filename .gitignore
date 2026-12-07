@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+worker/.wrangler/
+.dev.vars
+worker/.dev.vars
+*.log
+.DS_Store
+coverage/

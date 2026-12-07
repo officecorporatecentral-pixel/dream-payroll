@@ -1,0 +1,12 @@
+name = "dream-payroll"
+main = "dist/worker.js"
+compatibility_date = "2024-12-01"
+
+# No compatibility flags. The bundle is plain ES2022 (WebCrypto, fetch, D1).
+# Deploy target: https://dream-payroll.rdk-payroll.workers.dev
+# Upload worker/dist/worker.js. Bind D1 as "DB" to database dream-payroll.
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dream-payroll"
+database_id = "6b050ce5-56d4-4eb4-8de7-c60d74ffc001"
