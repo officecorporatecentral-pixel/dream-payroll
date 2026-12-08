@@ -12,6 +12,12 @@ compatibility_date = "2024-12-01"
 [triggers]
 crons = ["* * * * *"]
 
+# SELF is this script calling itself. A fetch() of the workers.dev URL from
+# inside the Worker is blocked, so the payslip chain must use this binding.
+[[services]]
+binding = "SELF"
+service = "dream-payroll"
+
 [[services]]
 binding = "PDF_RENDERER"
 service = "dream-payroll-pdf"
@@ -21,7 +27,4 @@ binding = "DB"
 database_name = "dream-payroll"
 database_id = "6b050ce5-56d4-4eb4-8de7-c60d74ffc001"
 
-# Optional plain var, not a secret. The cron uses it when a job has no stored origin.
-# Clicks store the request origin, so this is only the fallback.
-# [vars]
-# WORKER_PUBLIC_URL = "https://dream-payroll.rdk-payroll.workers.dev"
+# WORKER_PUBLIC_URL is not used to chain pumps. Do not fetch this Worker's own URL.

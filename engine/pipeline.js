@@ -5,6 +5,21 @@
  */
 
 export const RELAY_CONCURRENCY = 22;
+
+/** How many new pumps to start. Fills every free slot, not one chain. */
+export function slotsToStart(pending, inflight, cap = RELAY_CONCURRENCY) {
+  const room = Math.max(0, Number(cap) - Math.max(0, Number(inflight) || 0));
+  return Math.min(Math.max(0, Number(pending) || 0), room);
+}
+
+/**
+ * The next pump must be a service-binding call. A fetch of this Worker's own
+ * workers.dev URL is blocked as a same-worker subrequest, so the chain dies
+ * after one slip.
+ */
+export function chainTransport(hasSelfBinding) {
+  return hasSelfBinding ? 'SELF' : 'missing';
+}
 export const SLIPS_PER_INVOCATION = 1;
 export const MAX_SLIP_ATTEMPTS = 3;
 export const DEFAULT_DAILY_EMAIL_LIMIT = 500;

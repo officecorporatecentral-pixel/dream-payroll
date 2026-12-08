@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  WRITE_LIMIT_MESSAGE, cronActions, estimateMonthWrites, isD1WriteLimit, shouldWriteSetting,
+  WRITE_LIMIT_MESSAGE, cronActions, estimateMonthWrites, estimatePayslipStep, isD1WriteLimit, shouldWriteSetting,
 } from './d1budget.js';
 
 test('settings and the admin hash are written only when the value changes', () => {
@@ -21,15 +21,18 @@ test('the free-plan write limit becomes a clear message and an idle cron writes 
     stuckRetry: 0, stuckExhausted: 0, deferredDue: 0, reopenJobs: 0,
     running: 0, freshWorking: 0, inflight: 0, dailySent: 0, emailedToday: 0,
   }), []);
-  assert.deepEqual(cronActions({ stuckRetry: 2, inflight: 3, running: 1, freshWorking: 1, recent: 1, dailySent: 10, emailedToday: 4 }), ['reset-stuck']);
-  assert.ok(!cronActions({ inflight: 4, recent: 3, freshWorking: 0 }).includes('clear-inflight'));
-  assert.ok(cronActions({ inflight: 4, running: 0, freshWorking: 0, recent: 0 }).includes('clear-inflight'));
+  assert.deepEqual(cronActions({ stuckRetry: 2, inflight: 3, running: 1, freshWorking: 1, hot: 1, dailySent: 10, emailedToday: 4 }), ['reset-stuck']);
+  assert.ok(!cronActions({ inflight: 22, hot: 3, freshWorking: 0 }).includes('reconcile-inflight'));
+  assert.ok(cronActions({ inflight: 22, freshWorking: 0, hot: 0 }).includes('reconcile-inflight'));
   assert.ok(cronActions({ deferredDue: 1 }).includes('resume-deferred'));
 });
 
 test('one 500-employee month stays well under the 100,000 row write cap', () => {
   const est = estimateMonthWrites(500, 22);
   assert.equal(est.rows, 8160);
-  assert.equal(est.withJobIndexes, 12160);
+  assert.equal(est.withJobIndexes, 9160);
   assert.ok(est.withJobIndexes < 100000);
+  const slips = estimatePayslipStep(500, 22);
+  assert.equal(slips.rows, 1546);
+  assert.equal(slips.withUniqueIndex, 2046);
 });

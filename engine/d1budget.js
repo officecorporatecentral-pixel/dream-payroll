@@ -29,9 +29,9 @@ export function cronActions(s) {
   if ((s.stuckExhausted || 0) > 0) actions.push('fail-stuck');
   if ((s.deferredDue || 0) > 0) actions.push('resume-deferred');
   if ((s.reopenJobs || 0) > 0) actions.push('reopen-jobs');
-  const alive = (s.recent || 0) > 0 || (s.freshWorking || 0) > 0;
-  if (!alive && (s.inflight || 0) > 0) actions.push('clear-inflight');
-  if (!alive && (s.dailySent || 0) > (s.emailedToday || 0)) actions.push('refund-daily');
+  const hot = (s.hot || 0) > 0;
+  if ((s.inflight || 0) > (s.freshWorking || 0) && !hot) actions.push('reconcile-inflight');
+  if (!hot && !(s.freshWorking > 0) && (s.dailySent || 0) > (s.emailedToday || 0)) actions.push('refund-daily');
   return actions;
 }
 
@@ -40,8 +40,9 @@ export function cronActions(s) {
  * generate (1 run + n lines + 8 register rows), finalize (1 + n),
  * PDF job (insert, n items, claim + uploaded, one slot acquire/release per chain),
  * email job (same, plus a quota counter reserved in batches of COUNTER_BATCH).
- * Does not include index rows. `withJobIndexes` adds the job_items unique index
- * on insert and the (job_id, status) index on every insert and status change.
+ * Does not include index rows. `withJobIndexes` adds only the job_items unique
+ * index on insert. The (job_id, status) index is not created; it added a write
+ * on every insert and every status change.
  */
 export function estimateMonthWrites(n = 500, chains = 22) {
   const employees = Math.max(0, Number(n) || 0);
@@ -55,7 +56,7 @@ export function estimateMonthWrites(n = 500, chains = 22) {
   const slips = employees === 0 ? 0 : 2 + employees + employees * 2 + usedChains * 2;
   const emails = employees === 0 ? 0 : 2 + employees + employees * 2 + usedChains * 2 + usedChains * quotaPerChain;
   const rows = generate + finalize + slips + emails;
-  const jobIndexRows = employees * 8;
+  const jobIndexRows = employees * 2;
   return {
     rows,
     withJobIndexes: rows + jobIndexRows,
@@ -66,4 +67,16 @@ export function estimateMonthWrites(n = 500, chains = 22) {
     chains: usedChains,
     quotaPerChain,
   };
+}
+
+/** PDF generate step only: one job, n item inserts, claim + uploaded, slot per chain. */
+export function estimatePayslipStep(n = 500, chains = 22) {
+  const employees = Math.max(0, Number(n) || 0);
+  const lanes = employees === 0 ? 0 : Math.min(Math.max(1, chains), employees);
+  const job = employees === 0 ? 0 : 2;
+  const inserts = employees;
+  const statusWrites = employees * 2;
+  const slots = lanes * 2;
+  const rows = job + inserts + statusWrites + slots;
+  return { rows, withUniqueIndex: rows + inserts };
 }
