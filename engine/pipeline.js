@@ -20,6 +20,14 @@ export function slotsToStart(pending, inflight, cap = RELAY_CONCURRENCY) {
 export function chainTransport(hasSelfBinding) {
   return hasSelfBinding ? 'SELF' : 'missing';
 }
+
+/** Newest running job for this run, so a failed insert can be finished without a second job row. */
+export function runningJobToReuse(jobs) {
+  for (const job of jobs || []) {
+    if (job && job.status === 'running' && job.jobId) return job.jobId;
+  }
+  return '';
+}
 export const SLIPS_PER_INVOCATION = 1;
 export const MAX_SLIP_ATTEMPTS = 3;
 export const DEFAULT_DAILY_EMAIL_LIMIT = 500;

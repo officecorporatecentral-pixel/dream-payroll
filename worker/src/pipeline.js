@@ -7,8 +7,9 @@
 import { buildSlip } from '../../engine/payroll.js';
 import {
   RELAY_CONCURRENCY, SLIPS_PER_INVOCATION, allowance, canStartEmail, chainTransport, emailRecipient,
-  isQuotaError, nextUtcDay, shouldQueueEmail, shouldQueuePdf, slotsToStart, utcDay,
+  isQuotaError, nextUtcDay, runningJobToReuse, shouldQueueEmail, shouldQueuePdf, slotsToStart, utcDay,
 } from '../../engine/pipeline.js';
+import { jobItemInserts } from '../../engine/sqlbatch.js';
 import { COUNTER_BATCH, cronActions, isD1WriteLimit } from '../../engine/d1budget.js';
 import { folderPathFor, payslipFileName } from '../../engine/util.js';
 
@@ -187,19 +188,68 @@ async function insertJob(db, { runId, kind, sendEmail, origin, folderId }) {
   return jobId;
 }
 
-/** One multi-row INSERT per 40 employees. Each row is still a write; the dropped status index is what cuts the extra write. */
+/** Chunks of floor(100 / binds-per-row) so D1 accepts the statement, sent together with batch(). */
 async function insertItemRows(db, rows) {
-  const width = 40;
-  for (let i = 0; i < rows.length; i += width) {
-    const chunk = rows.slice(i, i + width);
-    const values = chunk.map(() => "(?, ?, ?, ?, 'pending', 0, '', ?, ?, ?, '')").join(', ');
-    const binds = [];
-    for (const row of chunk) {
-      binds.push(row.jobId, row.runId, row.employeeId, row.kind, row.driveFileId || '', row.ts, row.ts);
+  const statements = jobItemInserts(rows);
+  if (!statements.length) return;
+  await db.batch(statements.map((s) => db.prepare(s.sql).bind(...s.binds)));
+}
+
+async function openJob(db, spec) {
+  const rows = await db.prepare(
+    `SELECT job_id, status FROM jobs WHERE run_id = ? AND kind = ? ORDER BY created_at DESC`,
+  ).bind(spec.runId, spec.kind).all();
+  const reuse = runningJobToReuse((rows.results || []).map((r) => ({ jobId: r.job_id, status: r.status })));
+  if (reuse) {
+    await db.prepare(`UPDATE jobs SET
+        folder_id = CASE WHEN folder_id = '' AND ? != '' THEN ? ELSE folder_id END,
+        worker_origin = CASE WHEN worker_origin = '' AND ? != '' THEN ? ELSE worker_origin END,
+        updated_at = ?
+      WHERE job_id = ? AND status = 'running' AND (folder_id = '' OR worker_origin = '')`).bind(
+      spec.folderId || '', spec.folderId || '', spec.origin || '', spec.origin || '', nowIso(), reuse,
+    ).run();
+    return reuse;
+  }
+  return insertJob(db, spec);
+}
+
+async function backfillOpenJobs(db) {
+  const jobs = await db.prepare(
+    `SELECT job_id, run_id, kind FROM jobs WHERE status = 'running' ORDER BY created_at DESC`,
+  ).all();
+  const seen = new Set();
+  const ts = nowIso();
+  for (const job of jobs.results || []) {
+    const key = job.run_id + '\n' + job.kind;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const lines = await db.prepare('SELECT employee_id FROM run_lines WHERE run_id = ? ORDER BY employee_id').bind(job.run_id).all();
+    const have = await db.prepare('SELECT employee_id FROM job_items WHERE run_id = ? AND kind = ?').bind(job.run_id, job.kind).all();
+    const got = new Set((have.results || []).map((r) => r.employee_id));
+    const missing = [];
+    if (job.kind === 'email') {
+      const pdfs = await db.prepare(
+        `SELECT employee_id, drive_file_id FROM job_items WHERE run_id = ? AND kind = 'payslip' AND drive_file_id != ''`,
+      ).bind(job.run_id).all();
+      const fileOf = {};
+      (pdfs.results || []).forEach((r) => { fileOf[r.employee_id] = r.drive_file_id; });
+      for (const line of lines.results || []) {
+        if (got.has(line.employee_id) || !fileOf[line.employee_id]) continue;
+        missing.push({
+          jobId: job.job_id, runId: job.run_id, employeeId: line.employee_id,
+          kind: 'email', driveFileId: fileOf[line.employee_id], ts,
+        });
+      }
+    } else {
+      for (const line of lines.results || []) {
+        if (got.has(line.employee_id)) continue;
+        missing.push({
+          jobId: job.job_id, runId: job.run_id, employeeId: line.employee_id,
+          kind: job.kind || 'payslip', driveFileId: '', ts,
+        });
+      }
     }
-    await db.prepare(`INSERT INTO job_items (
-      job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
-    ) VALUES ${values}`).bind(...binds).run();
+    if (missing.length) await insertItemRows(db, missing);
   }
 }
 
@@ -217,7 +267,7 @@ export async function startGenerate(env, ctx, request, runId) {
   const folderPath = folderPathFor(runId, run.period);
   const folderId = await ensureFolder(env, folderPath);
   const origin = originOf(request, env);
-  const jobId = await insertJob(db, { runId, kind: 'payslip', sendEmail: false, origin, folderId });
+  const jobId = await openJob(db, { runId, kind: 'payslip', sendEmail: false, origin, folderId });
   const ts = nowIso();
   const inserts = [];
   const updates = [];
@@ -237,14 +287,16 @@ export async function startGenerate(env, ctx, request, runId) {
         WHERE run_id = ? AND employee_id = ? AND kind = 'payslip' AND status != 'pending'`).bind(jobId, ts, runId, line.employee_id));
     }
   }
-  try {
-    await insertItemRows(db, inserts);
+  await insertItemRows(db, inserts);
+  if (updates.length) {
     for (let i = 0; i < updates.length; i += 40) await db.batch(updates.slice(i, i + 40));
-  } catch (err) {
-    if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
   }
   if (!queued) {
-    await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
+    const busy = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
+      WHERE run_id = ? AND kind = 'payslip' AND status IN ('pending', 'working', 'failed') AND attempts < 3`).bind(runId).first();
+    if (!Number(busy?.n)) {
+      await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ? AND status != 'done'`).bind(ts, ts, jobId).run();
+    }
     const status = await payslipStatus(db, runId);
     return { ok: true, jobId, queued: 0, dispatched: false, status, message: status.confirmed || 'Nothing to upload — every slip in this run already has a Drive file.' };
   }
@@ -284,7 +336,7 @@ export async function startEmail(env, ctx, request, runId) {
   const have = {};
   (existing.results || []).forEach((r) => { have[r.employee_id] = r; });
   const origin = originOf(request, env);
-  const jobId = await insertJob(db, { runId, kind: 'email', sendEmail: true, origin, folderId: '' });
+  const jobId = await openJob(db, { runId, kind: 'email', sendEmail: true, origin, folderId: '' });
   const ts = nowIso();
   const inserts = [];
   const updates = [];
@@ -305,14 +357,16 @@ export async function startEmail(env, ctx, request, runId) {
         WHERE run_id = ? AND employee_id = ? AND kind = 'email' AND status != 'pending'`).bind(jobId, row.driveFileId, ts, runId, line.employee_id));
     }
   }
-  try {
-    await insertItemRows(db, inserts);
+  await insertItemRows(db, inserts);
+  if (updates.length) {
     for (let i = 0; i < updates.length; i += 40) await db.batch(updates.slice(i, i + 40));
-  } catch (err) {
-    if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
   }
   if (!queued) {
-    await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
+    const busy = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
+      WHERE run_id = ? AND kind = 'email' AND status IN ('pending', 'working', 'failed', 'email_deferred') AND attempts < 3`).bind(runId).first();
+    if (!Number(busy?.n)) {
+      await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ? AND status != 'done'`).bind(ts, ts, jobId).run();
+    }
     return { ok: true, jobId, queued: 0, status: await payslipStatus(db, runId), message: 'Nothing to send — these slips were already emailed.' };
   }
   const started = await kick(env, ctx, jobId);
@@ -713,6 +767,7 @@ export async function pumpRequest(request, env, ctx) {
 export async function resumePipelines(env, ctx) {
   const db = env.DB;
   await ensurePipelineSchema(db);
+  await backfillOpenJobs(db);
   const cutoff = new Date(Date.now() - 120000).toISOString();
   const hotCutoff = new Date(Date.now() - 15000).toISOString();
   const now = nowIso();

@@ -1432,6 +1432,12 @@ function slotsToStart(pending, inflight, cap = RELAY_CONCURRENCY) {
 function chainTransport(hasSelfBinding) {
   return hasSelfBinding ? "SELF" : "missing";
 }
+function runningJobToReuse(jobs) {
+  for (const job of jobs || []) {
+    if (job && job.status === "running" && job.jobId) return job.jobId;
+  }
+  return "";
+}
 var SLIPS_PER_INVOCATION = 1;
 function canStartEmail(generate) {
   const g = generate || {};
@@ -1494,6 +1500,37 @@ function cronActions(s) {
   if ((s.inflight || 0) > (s.freshWorking || 0) && !hot) actions.push("reconcile-inflight");
   if (!hot && !(s.freshWorking > 0) && (s.dailySent || 0) > (s.emailedToday || 0)) actions.push("refund-daily");
   return actions;
+}
+
+// engine/sqlbatch.js
+var D1_MAX_VARS = 100;
+var JOB_ITEM_ROW = "(?, ?, ?, ?, 'pending', 0, '', ?, ?, ?, '')";
+var JOB_ITEM_PARAMS = (JOB_ITEM_ROW.match(/\?/g) || []).length;
+function chunkWidth(paramsPerRow, maxVars = D1_MAX_VARS) {
+  const params = Math.max(1, Number(paramsPerRow) || 1);
+  return Math.max(1, Math.floor(maxVars / params));
+}
+function jobItemInserts(rows, maxVars = D1_MAX_VARS) {
+  const list = rows || [];
+  const width = chunkWidth(JOB_ITEM_PARAMS, maxVars);
+  const statements = [];
+  for (let i = 0; i < list.length; i += width) {
+    const chunk = list.slice(i, i + width);
+    const binds = [];
+    for (const row of chunk) {
+      binds.push(row.jobId, row.runId, row.employeeId, row.kind, row.driveFileId || "", row.ts, row.ts);
+    }
+    if (binds.length > maxVars) {
+      throw new Error("D1_ERROR: too many SQL variables");
+    }
+    statements.push({
+      sql: `INSERT OR IGNORE INTO job_items (
+        job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
+      ) VALUES ${chunk.map(() => JOB_ITEM_ROW).join(", ")}`,
+      binds
+    });
+  }
+  return statements;
 }
 
 // engine/csv.js
@@ -1795,17 +1832,79 @@ async function insertJob(db, { runId: runId2, kind, sendEmail, origin, folderId 
   return jobId;
 }
 async function insertItemRows(db, rows) {
-  const width = 40;
-  for (let i = 0; i < rows.length; i += width) {
-    const chunk = rows.slice(i, i + width);
-    const values = chunk.map(() => "(?, ?, ?, ?, 'pending', 0, '', ?, ?, ?, '')").join(", ");
-    const binds = [];
-    for (const row of chunk) {
-      binds.push(row.jobId, row.runId, row.employeeId, row.kind, row.driveFileId || "", row.ts, row.ts);
+  const statements = jobItemInserts(rows);
+  if (!statements.length) return;
+  await db.batch(statements.map((s) => db.prepare(s.sql).bind(...s.binds)));
+}
+async function openJob(db, spec) {
+  const rows = await db.prepare(
+    `SELECT job_id, status FROM jobs WHERE run_id = ? AND kind = ? ORDER BY created_at DESC`
+  ).bind(spec.runId, spec.kind).all();
+  const reuse = runningJobToReuse((rows.results || []).map((r) => ({ jobId: r.job_id, status: r.status })));
+  if (reuse) {
+    await db.prepare(`UPDATE jobs SET
+        folder_id = CASE WHEN folder_id = '' AND ? != '' THEN ? ELSE folder_id END,
+        worker_origin = CASE WHEN worker_origin = '' AND ? != '' THEN ? ELSE worker_origin END,
+        updated_at = ?
+      WHERE job_id = ? AND status = 'running' AND (folder_id = '' OR worker_origin = '')`).bind(
+      spec.folderId || "",
+      spec.folderId || "",
+      spec.origin || "",
+      spec.origin || "",
+      nowIso(),
+      reuse
+    ).run();
+    return reuse;
+  }
+  return insertJob(db, spec);
+}
+async function backfillOpenJobs(db) {
+  const jobs = await db.prepare(
+    `SELECT job_id, run_id, kind FROM jobs WHERE status = 'running' ORDER BY created_at DESC`
+  ).all();
+  const seen = /* @__PURE__ */ new Set();
+  const ts = nowIso();
+  for (const job of jobs.results || []) {
+    const key = job.run_id + "\n" + job.kind;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const lines = await db.prepare("SELECT employee_id FROM run_lines WHERE run_id = ? ORDER BY employee_id").bind(job.run_id).all();
+    const have = await db.prepare("SELECT employee_id FROM job_items WHERE run_id = ? AND kind = ?").bind(job.run_id, job.kind).all();
+    const got = new Set((have.results || []).map((r) => r.employee_id));
+    const missing = [];
+    if (job.kind === "email") {
+      const pdfs = await db.prepare(
+        `SELECT employee_id, drive_file_id FROM job_items WHERE run_id = ? AND kind = 'payslip' AND drive_file_id != ''`
+      ).bind(job.run_id).all();
+      const fileOf = {};
+      (pdfs.results || []).forEach((r) => {
+        fileOf[r.employee_id] = r.drive_file_id;
+      });
+      for (const line of lines.results || []) {
+        if (got.has(line.employee_id) || !fileOf[line.employee_id]) continue;
+        missing.push({
+          jobId: job.job_id,
+          runId: job.run_id,
+          employeeId: line.employee_id,
+          kind: "email",
+          driveFileId: fileOf[line.employee_id],
+          ts
+        });
+      }
+    } else {
+      for (const line of lines.results || []) {
+        if (got.has(line.employee_id)) continue;
+        missing.push({
+          jobId: job.job_id,
+          runId: job.run_id,
+          employeeId: line.employee_id,
+          kind: job.kind || "payslip",
+          driveFileId: "",
+          ts
+        });
+      }
     }
-    await db.prepare(`INSERT INTO job_items (
-      job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
-    ) VALUES ${values}`).bind(...binds).run();
+    if (missing.length) await insertItemRows(db, missing);
   }
 }
 async function startGenerate(env, ctx, request, runId2) {
@@ -1824,7 +1923,7 @@ async function startGenerate(env, ctx, request, runId2) {
   const folderPath = folderPathFor(runId2, run.period);
   const folderId = await ensureFolder(env, folderPath);
   const origin = originOf(request, env);
-  const jobId = await insertJob(db, { runId: runId2, kind: "payslip", sendEmail: false, origin, folderId });
+  const jobId = await openJob(db, { runId: runId2, kind: "payslip", sendEmail: false, origin, folderId });
   const ts = nowIso();
   const inserts = [];
   const updates = [];
@@ -1844,14 +1943,16 @@ async function startGenerate(env, ctx, request, runId2) {
         WHERE run_id = ? AND employee_id = ? AND kind = 'payslip' AND status != 'pending'`).bind(jobId, ts, runId2, line.employee_id));
     }
   }
-  try {
-    await insertItemRows(db, inserts);
+  await insertItemRows(db, inserts);
+  if (updates.length) {
     for (let i = 0; i < updates.length; i += 40) await db.batch(updates.slice(i, i + 40));
-  } catch (err) {
-    if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
   }
   if (!queued) {
-    await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
+    const busy = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
+      WHERE run_id = ? AND kind = 'payslip' AND status IN ('pending', 'working', 'failed') AND attempts < 3`).bind(runId2).first();
+    if (!Number(busy?.n)) {
+      await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ? AND status != 'done'`).bind(ts, ts, jobId).run();
+    }
     const status2 = await payslipStatus(db, runId2);
     return { ok: true, jobId, queued: 0, dispatched: false, status: status2, message: status2.confirmed || "Nothing to upload \u2014 every slip in this run already has a Drive file." };
   }
@@ -1893,7 +1994,7 @@ async function startEmail(env, ctx, request, runId2) {
     have[r.employee_id] = r;
   });
   const origin = originOf(request, env);
-  const jobId = await insertJob(db, { runId: runId2, kind: "email", sendEmail: true, origin, folderId: "" });
+  const jobId = await openJob(db, { runId: runId2, kind: "email", sendEmail: true, origin, folderId: "" });
   const ts = nowIso();
   const inserts = [];
   const updates = [];
@@ -1914,14 +2015,16 @@ async function startEmail(env, ctx, request, runId2) {
         WHERE run_id = ? AND employee_id = ? AND kind = 'email' AND status != 'pending'`).bind(jobId, row.driveFileId, ts, runId2, line.employee_id));
     }
   }
-  try {
-    await insertItemRows(db, inserts);
+  await insertItemRows(db, inserts);
+  if (updates.length) {
     for (let i = 0; i < updates.length; i += 40) await db.batch(updates.slice(i, i + 40));
-  } catch (err) {
-    if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
   }
   if (!queued) {
-    await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
+    const busy = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
+      WHERE run_id = ? AND kind = 'email' AND status IN ('pending', 'working', 'failed', 'email_deferred') AND attempts < 3`).bind(runId2).first();
+    if (!Number(busy?.n)) {
+      await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ? AND status != 'done'`).bind(ts, ts, jobId).run();
+    }
     return { ok: true, jobId, queued: 0, status: await payslipStatus(db, runId2), message: "Nothing to send \u2014 these slips were already emailed." };
   }
   const started = await kick(env, ctx, jobId);
@@ -2336,6 +2439,7 @@ async function pumpRequest(request, env, ctx) {
 async function resumePipelines(env, ctx) {
   const db = env.DB;
   await ensurePipelineSchema(db);
+  await backfillOpenJobs(db);
   const cutoff = new Date(Date.now() - 12e4).toISOString();
   const hotCutoff = new Date(Date.now() - 15e3).toISOString();
   const now = nowIso();
