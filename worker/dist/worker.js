@@ -1425,6 +1425,13 @@ function jobItemsAuth({ hasSession, jobTokenActive }) {
 
 // engine/pipeline.js
 var RELAY_CONCURRENCY = 22;
+function slotsToStart(pending, inflight, cap = RELAY_CONCURRENCY) {
+  const room = Math.max(0, Number(cap) - Math.max(0, Number(inflight) || 0));
+  return Math.min(Math.max(0, Number(pending) || 0), room);
+}
+function chainTransport(hasSelfBinding) {
+  return hasSelfBinding ? "SELF" : "missing";
+}
 var SLIPS_PER_INVOCATION = 1;
 function canStartEmail(generate) {
   const g = generate || {};
@@ -1483,9 +1490,9 @@ function cronActions(s) {
   if ((s.stuckExhausted || 0) > 0) actions.push("fail-stuck");
   if ((s.deferredDue || 0) > 0) actions.push("resume-deferred");
   if ((s.reopenJobs || 0) > 0) actions.push("reopen-jobs");
-  const alive = (s.recent || 0) > 0 || (s.freshWorking || 0) > 0;
-  if (!alive && (s.inflight || 0) > 0) actions.push("clear-inflight");
-  if (!alive && (s.dailySent || 0) > (s.emailedToday || 0)) actions.push("refund-daily");
+  const hot = (s.hot || 0) > 0;
+  if ((s.inflight || 0) > (s.freshWorking || 0) && !hot) actions.push("reconcile-inflight");
+  if (!hot && !(s.freshWorking > 0) && (s.dailySent || 0) > (s.emailedToday || 0)) actions.push("refund-daily");
   return actions;
 }
 
@@ -1678,6 +1685,15 @@ async function ensurePipelineSchema(db) {
   if (!jobNames.has("folder_id")) {
     await db.prepare("ALTER TABLE jobs ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''").run();
   }
+  const slotCols = await db.prepare("PRAGMA table_info(pipeline_slots)").all();
+  const slotNames = new Set((slotCols.results || []).map((c) => c.name));
+  if (!slotNames.has("chain_failures")) {
+    await db.prepare("ALTER TABLE pipeline_slots ADD COLUMN chain_failures INTEGER NOT NULL DEFAULT 0").run();
+  }
+  const statusIndex = await db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_job_items_job'"
+  ).first();
+  if (statusIndex) await db.prepare("DROP INDEX idx_job_items_job").run();
   schemaReady = true;
 }
 async function pumpHeader(env, jobId) {
@@ -1728,7 +1744,8 @@ async function payslipStatus(db, runId2) {
     email,
     canEmail: canStartEmail(generate),
     message: generate.total ? generate.uploaded + " of " + generate.total + " uploaded" + (canStartEmail(generate) ? ". All " + generate.total + " payslips generated." : "") : "No employees in this month.",
-    confirmed: canStartEmail(generate) ? "All " + generate.total + " payslips generated" : ""
+    confirmed: canStartEmail(generate) ? "All " + generate.total + " payslips generated" : "",
+    chainFailures: Number((await db.prepare("SELECT chain_failures FROM pipeline_slots WHERE id = 1").first())?.chain_failures) || 0
   };
 }
 async function companyFor(db) {
@@ -1777,6 +1794,20 @@ async function insertJob(db, { runId: runId2, kind, sendEmail, origin, folderId 
   ).run();
   return jobId;
 }
+async function insertItemRows(db, rows) {
+  const width = 40;
+  for (let i = 0; i < rows.length; i += width) {
+    const chunk = rows.slice(i, i + width);
+    const values = chunk.map(() => "(?, ?, ?, ?, 'pending', 0, '', ?, ?, ?, '')").join(", ");
+    const binds = [];
+    for (const row of chunk) {
+      binds.push(row.jobId, row.runId, row.employeeId, row.kind, row.driveFileId || "", row.ts, row.ts);
+    }
+    await db.prepare(`INSERT INTO job_items (
+      job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
+    ) VALUES ${values}`).bind(...binds).run();
+  }
+}
 async function startGenerate(env, ctx, request, runId2) {
   const db = env.DB;
   await ensurePipelineSchema(db);
@@ -1795,7 +1826,8 @@ async function startGenerate(env, ctx, request, runId2) {
   const origin = originOf(request, env);
   const jobId = await insertJob(db, { runId: runId2, kind: "payslip", sendEmail: false, origin, folderId });
   const ts = nowIso();
-  const stmts = [];
+  const inserts = [];
+  const updates = [];
   let queued = 0;
   for (const line of lines.results || []) {
     const prev = have[line.employee_id];
@@ -1806,17 +1838,15 @@ async function startGenerate(env, ctx, request, runId2) {
     };
     if (!shouldQueuePdf(row)) continue;
     queued++;
-    if (!prev) {
-      stmts.push(db.prepare(`INSERT INTO job_items (
-        job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
-      ) VALUES (?, ?, ?, 'payslip', 'pending', 0, '', '', ?, ?, '')`).bind(jobId, runId2, line.employee_id, ts, ts));
-    } else {
-      stmts.push(db.prepare(`UPDATE job_items SET job_id = ?, status = 'pending', attempts = 0, last_error = '', updated_at = ?
-        WHERE run_id = ? AND employee_id = ? AND kind = 'payslip'`).bind(jobId, ts, runId2, line.employee_id));
+    if (!prev) inserts.push({ jobId, runId: runId2, employeeId: line.employee_id, kind: "payslip", driveFileId: "", ts });
+    else {
+      updates.push(db.prepare(`UPDATE job_items SET job_id = ?, status = 'pending', attempts = 0, last_error = '', updated_at = ?
+        WHERE run_id = ? AND employee_id = ? AND kind = 'payslip' AND status != 'pending'`).bind(jobId, ts, runId2, line.employee_id));
     }
   }
   try {
-    for (let i = 0; i < stmts.length; i += 40) await db.batch(stmts.slice(i, i + 40));
+    await insertItemRows(db, inserts);
+    for (let i = 0; i < updates.length; i += 40) await db.batch(updates.slice(i, i + 40));
   } catch (err) {
     if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
   }
@@ -1825,7 +1855,7 @@ async function startGenerate(env, ctx, request, runId2) {
     const status2 = await payslipStatus(db, runId2);
     return { ok: true, jobId, queued: 0, dispatched: false, status: status2, message: status2.confirmed || "Nothing to upload \u2014 every slip in this run already has a Drive file." };
   }
-  const started = await kick(env, ctx, jobId, origin);
+  const started = await kick(env, ctx, jobId);
   const status = await payslipStatus(db, runId2);
   return { ok: true, jobId, queued, started, folderId, status, message: "Generating " + queued + " payslip" + (queued === 1 ? "" : "s") + " on Cloudflare." };
 }
@@ -1835,11 +1865,10 @@ async function retryGenerate(env, ctx, request, runId2) {
   const ts = nowIso();
   await db.prepare(`UPDATE job_items SET status = 'pending', attempts = 0, updated_at = ?
     WHERE run_id = ? AND kind = 'payslip' AND status = 'failed'`).bind(ts, runId2).run();
-  const job = await db.prepare(`SELECT job_id, worker_origin FROM jobs
+  const job = await db.prepare(`SELECT job_id FROM jobs
     WHERE run_id = ? AND kind = 'payslip' ORDER BY created_at DESC LIMIT 1`).bind(runId2).first();
   if (!job) return startGenerate(env, ctx, request, runId2);
-  const origin = originOf(request, env) || job.worker_origin;
-  const started = await kick(env, ctx, job.job_id, origin);
+  const started = await kick(env, ctx, job.job_id);
   return { ok: true, jobId: job.job_id, started, status: await payslipStatus(db, runId2), message: "Retrying failed payslips." };
 }
 async function startEmail(env, ctx, request, runId2) {
@@ -1866,7 +1895,8 @@ async function startEmail(env, ctx, request, runId2) {
   const origin = originOf(request, env);
   const jobId = await insertJob(db, { runId: runId2, kind: "email", sendEmail: true, origin, folderId: "" });
   const ts = nowIso();
-  const stmts = [];
+  const inserts = [];
+  const updates = [];
   let queued = 0;
   for (const line of lines.results || []) {
     const prev = have[line.employee_id];
@@ -1878,17 +1908,15 @@ async function startEmail(env, ctx, request, runId2) {
     if (!shouldQueueEmail(row, status.generate)) continue;
     if (mode === "production" && !line.email) continue;
     queued++;
-    if (!prev) {
-      stmts.push(db.prepare(`INSERT INTO job_items (
-        job_id, run_id, employee_id, kind, status, attempts, last_error, drive_file_id, created_at, updated_at, deferred_until
-      ) VALUES (?, ?, ?, 'email', 'pending', 0, '', ?, ?, ?, '')`).bind(jobId, runId2, line.employee_id, row.driveFileId, ts, ts));
-    } else {
-      stmts.push(db.prepare(`UPDATE job_items SET job_id = ?, status = 'pending', attempts = 0, last_error = '', drive_file_id = ?, updated_at = ?, deferred_until = ''
-        WHERE run_id = ? AND employee_id = ? AND kind = 'email'`).bind(jobId, row.driveFileId, ts, runId2, line.employee_id));
+    if (!prev) inserts.push({ jobId, runId: runId2, employeeId: line.employee_id, kind: "email", driveFileId: row.driveFileId, ts });
+    else {
+      updates.push(db.prepare(`UPDATE job_items SET job_id = ?, status = 'pending', attempts = 0, last_error = '', drive_file_id = ?, updated_at = ?, deferred_until = ''
+        WHERE run_id = ? AND employee_id = ? AND kind = 'email' AND status != 'pending'`).bind(jobId, row.driveFileId, ts, runId2, line.employee_id));
     }
   }
   try {
-    for (let i = 0; i < stmts.length; i += 40) await db.batch(stmts.slice(i, i + 40));
+    await insertItemRows(db, inserts);
+    for (let i = 0; i < updates.length; i += 40) await db.batch(updates.slice(i, i + 40));
   } catch (err) {
     if (!/UNIQUE/i.test(String(err && err.message || err))) throw err;
   }
@@ -1896,7 +1924,7 @@ async function startEmail(env, ctx, request, runId2) {
     await db.prepare(`UPDATE jobs SET status = 'done', finished_at = ?, updated_at = ? WHERE job_id = ?`).bind(ts, ts, jobId).run();
     return { ok: true, jobId, queued: 0, status: await payslipStatus(db, runId2), message: "Nothing to send \u2014 these slips were already emailed." };
   }
-  const started = await kick(env, ctx, jobId, origin);
+  const started = await kick(env, ctx, jobId);
   return {
     ok: true,
     jobId,
@@ -1916,25 +1944,57 @@ async function retryEmail(env, ctx, request, runId2) {
     WHERE run_id = ? AND kind = 'email' AND status = 'failed'`).bind(ts, runId2).run();
   const job = await db.prepare(`SELECT job_id FROM jobs WHERE run_id = ? AND kind = 'email' ORDER BY created_at DESC LIMIT 1`).bind(runId2).first();
   if (!job) return startEmail(env, ctx, request, runId2);
-  const started = await kick(env, ctx, job.job_id, originOf(request, env));
+  const started = await kick(env, ctx, job.job_id);
   return { ok: true, jobId: job.job_id, started, message: "Retrying failed emails." };
 }
-async function kick(env, ctx, jobId, origin) {
+async function noteChainFailure(env, jobId, message) {
+  const text = String(message || "chain failed").slice(0, 300);
+  console.error("payslip chain failed", jobId, text);
+  try {
+    await env.DB.prepare("UPDATE pipeline_slots SET chain_failures = chain_failures + 1 WHERE id = 1").run();
+  } catch (err) {
+    console.error("could not count chain failure", jobId, String(err && err.message || err));
+  }
+}
+var PUMP_URL = "https://dream-payroll/api/internal/pump";
+async function dispatchPump(env, jobId, body) {
+  if (chainTransport(!!(env.SELF && env.SELF.fetch)) !== "SELF") {
+    await noteChainFailure(env, jobId, "SELF service binding is not configured");
+    return false;
+  }
+  try {
+    const token = await pumpHeader(env, jobId);
+    const res = await env.SELF.fetch(PUMP_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-pump-token": token },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const detail = await res.text();
+      await noteChainFailure(env, jobId, "HTTP " + res.status + " " + detail.slice(0, 180));
+      return false;
+    }
+    return true;
+  } catch (err) {
+    await noteChainFailure(env, jobId, String(err && err.message || err));
+    return false;
+  }
+}
+async function kick(env, ctx, jobId) {
   const db = env.DB;
+  if (chainTransport(!!(env.SELF && env.SELF.fetch)) !== "SELF") {
+    await noteChainFailure(env, jobId, "SELF service binding is not configured");
+    return 0;
+  }
   const pending = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
     WHERE job_id = ? AND status IN ('pending', 'failed') AND attempts < 3`).bind(jobId).first();
   const slots = await db.prepare("SELECT inflight FROM pipeline_slots WHERE id = 1").first();
-  const room = Math.max(0, RELAY_CONCURRENCY - Number(slots?.inflight || 0));
-  const n = Math.min(Number(pending?.n) || 0, room);
+  const n = slotsToStart(Number(pending?.n) || 0, Number(slots?.inflight) || 0, RELAY_CONCURRENCY);
   if (!n || !ctx) return 0;
-  const token = await pumpHeader(env, jobId);
-  const url = origin.replace(/\/$/, "") + "/api/internal/pump";
-  ctx.waitUntil(Promise.all(Array.from({ length: n }, () => fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-pump-token": token },
-    body: JSON.stringify({ jobId })
-  }).catch(() => {
-  }))));
+  const bodies = Array.from({ length: n }, () => ({ jobId }));
+  const run = Promise.all(bodies.map((body) => dispatchPump(env, jobId, body)));
+  ctx.waitUntil(run.then(() => {
+  }));
   return n;
 }
 async function claim(db, jobId) {
@@ -2256,18 +2316,19 @@ async function pumpRequest(request, env, ctx) {
     }
   }
   if (more && ctx) {
-    const origin = job.worker_origin || originOf(null, env);
-    const token = await pumpHeader(env, jobId);
     const next = { jobId, held: true };
     if (job.kind === "email") {
       if (budget.dailyLeft != null) next.dailyLeft = budget.dailyLeft;
       if (budget.testLeft != null) next.testLeft = budget.testLeft;
     }
-    ctx.waitUntil(fetch(origin.replace(/\/$/, "") + "/api/internal/pump", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-pump-token": token },
-      body: JSON.stringify(next)
-    }).catch(() => {
+    ctx.waitUntil(dispatchPump(env, jobId, next).then(async (ok) => {
+      if (!ok && owns) {
+        try {
+          await release(env.DB);
+        } catch (err) {
+          console.error("slot release after chain failure", jobId, String(err && err.message || err));
+        }
+      }
     }));
   }
   return Response.json({ ok: true, more });
@@ -2276,6 +2337,7 @@ async function resumePipelines(env, ctx) {
   const db = env.DB;
   await ensurePipelineSchema(db);
   const cutoff = new Date(Date.now() - 12e4).toISOString();
+  const hotCutoff = new Date(Date.now() - 15e3).toISOString();
   const now = nowIso();
   const day = utcDay(now);
   const counts = await db.prepare(`SELECT
@@ -2284,15 +2346,15 @@ async function resumePipelines(env, ctx) {
       SUM(CASE WHEN status = 'working' AND updated_at >= ? THEN 1 ELSE 0 END) AS fresh_working,
       SUM(CASE WHEN kind = 'email' AND status = 'email_deferred' AND deferred_until != '' AND deferred_until <= ? THEN 1 ELSE 0 END) AS deferred_due,
       SUM(CASE WHEN status IN ('pending', 'failed') AND attempts < 3 THEN 1 ELSE 0 END) AS runnable,
-      SUM(CASE WHEN updated_at >= ? THEN 1 ELSE 0 END) AS recent
-    FROM job_items`).bind(cutoff, cutoff, cutoff, now, cutoff).first();
+      SUM(CASE WHEN updated_at >= ? THEN 1 ELSE 0 END) AS hot
+    FROM job_items`).bind(cutoff, cutoff, cutoff, now, hotCutoff).first();
   const running = await db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status = 'running'").first();
   const slot = await db.prepare("SELECT inflight FROM pipeline_slots WHERE id = 1").first();
   const daily = await db.prepare("SELECT sent FROM email_daily WHERE day = ?").bind(day).first();
   const runnable = Number(counts?.runnable) || 0;
   const runningN = Number(running?.n) || 0;
   const fresh = Number(counts?.fresh_working) || 0;
-  const recent = Number(counts?.recent) || 0;
+  const hot = Number(counts?.hot) || 0;
   let reopenJobs = 0;
   if (runnable > 0) {
     const done = await db.prepare(`SELECT COUNT(*) AS n FROM jobs j WHERE j.status = 'done' AND EXISTS (
@@ -2301,7 +2363,7 @@ async function resumePipelines(env, ctx) {
     reopenJobs = Number(done?.n) || 0;
   }
   let emailedToday = 0;
-  if (daily && !recent && !fresh && Number(daily.sent) > 0) {
+  if (daily && !hot && !fresh && Number(daily.sent) > 0) {
     const sentRows = await db.prepare(`SELECT COUNT(*) AS n FROM job_items
       WHERE kind = 'email' AND status = 'emailed' AND updated_at >= ?`).bind(day).first();
     emailedToday = Number(sentRows?.n) || 0;
@@ -2313,7 +2375,7 @@ async function resumePipelines(env, ctx) {
     reopenJobs,
     running: runningN,
     freshWorking: fresh,
-    recent,
+    hot,
     inflight: Number(slot?.inflight) || 0,
     dailySent: Number(daily?.sent) || 0,
     emailedToday
@@ -2339,19 +2401,18 @@ async function resumePipelines(env, ctx) {
       await db.prepare(`UPDATE jobs SET status = 'running', updated_at = ? WHERE job_id = ? AND status != 'running'`).bind(now, row.job_id).run();
     }
   }
-  if (actions.has("clear-inflight")) {
-    await db.prepare("UPDATE pipeline_slots SET inflight = 0 WHERE id = 1 AND inflight != 0").run();
+  if (actions.has("reconcile-inflight")) {
+    await db.prepare("UPDATE pipeline_slots SET inflight = ? WHERE id = 1 AND inflight != ?").bind(fresh, fresh).run();
   }
   if (actions.has("refund-daily")) {
     await db.prepare("UPDATE email_daily SET sent = ? WHERE day = ? AND sent != ?").bind(emailedToday, day, emailedToday).run();
   }
-  const jobs = await db.prepare(`SELECT DISTINCT j.job_id, j.worker_origin FROM jobs j
+  const jobs = await db.prepare(`SELECT DISTINCT j.job_id FROM jobs j
     JOIN job_items i ON i.job_id = j.job_id
     WHERE j.status = 'running' AND i.status IN ('pending', 'failed') AND i.attempts < 3`).all();
   let started = 0;
   for (const job of jobs.results || []) {
-    const origin = job.worker_origin || env.WORKER_PUBLIC_URL || PUBLIC_ORIGIN;
-    started += await kick(env, ctx, job.job_id, origin);
+    started += await kick(env, ctx, job.job_id);
   }
   return { ok: true, started, writes: actions.size };
 }
@@ -5048,6 +5109,7 @@ async function pollPayslips(runId, panel, sendBtn) {
       el('p', { text: (g.uploaded || 0) + ' of ' + (g.total || 0) + ' uploaded. Failed ' + (g.failed || 0) + '.' }),
     ];
     if (s.confirmed) kids.push(msgBox('ok', s.confirmed));
+    if (s.chainFailures) kids.push(msgBox('bad', 'Chain errors: ' + s.chainFailures + '. The worker log says payslip chain failed. Slots are released so the job can continue.'));
     kids.push(el('p', { class:'hint', text: 'Email: queued ' + (em.queued || 0) + ', sent ' + (em.sent || 0) + ', failed ' + (em.failed || 0) + ', deferred ' + (em.deferred || 0) + '.' }));
     panel.replaceChildren(...kids);
     if (sendBtn) sendBtn.disabled = !s.canEmail;

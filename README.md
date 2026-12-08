@@ -9,7 +9,7 @@ Statutory rates in the seed data are placeholders (PF 12% / 12% on min(Basic, 15
 ```
 Browser  →  Worker (dream-payroll) + D1
                  │  Generate payslips / Send by email
-                 │  one slip per self-fetch, about 22 in flight
+                 │  one slip per SELF service-binding call, about 22 in flight
                  │  cron every minute resumes anything stuck
                  ▼
             Worker (dream-payroll-pdf)   pdf-lib, one slip
@@ -21,7 +21,7 @@ Browser  →  Worker (dream-payroll) + D1
 
 The payroll math lives in `engine/` and is shared by the Worker and the test suite. The UI Worker does not import pdf-lib. Each payroll request computes at most 20 employees so it can stay inside the Workers Free CPU budget. Each PDF invocation renders one slip.
 
-Queues and Workflows are on the free plan, and neither is used. Queues allow 10,000 operations a day, and a message typically costs three (write, read, delete), so a 500-person generate plus email is already about 3,000 operations before retries. Workflows allow 3,000 steps a day, and the same month is about 1,000 steps before a second run or a retry. Self-chained fetches use the 100,000 request/day budget instead: one request per slip, plus one cron request a minute (1,440 a day). Fetch time waiting on the relay does not count as CPU. A D1 counter (`pipeline_slots`) keeps about 22 relay calls in flight, under the Apps Script concurrency of about 30.
+Queues and Workflows are on the free plan, and neither is used. Queues allow 10,000 operations a day, and a message typically costs three (write, read, delete), so a 500-person generate plus email is already about 3,000 operations before retries. Workflows allow 3,000 steps a day, and the same month is about 1,000 steps before a second run or a retry. The next pump is a service binding named `SELF` that points at `dream-payroll` itself. A `fetch` of this Worker's own `workers.dev` URL is blocked as a same-worker subrequest, so that call was dying after one slip and only the cron moved the job. Each slip is still its own invocation (10 ms CPU, wait on the relay does not count). A D1 counter (`pipeline_slots`) keeps about 22 relay calls in flight. The cron, once a minute, refills every free slot when no slip has finished for 15 seconds. A failed chain is logged as `payslip chain failed` and counted on `pipeline_slots.chain_failures`.
 
 ## What you deploy
 
@@ -56,9 +56,19 @@ If you upload the scripts through the Cloudflare API instead of Wrangler, create
 |---|---|---|
 | PDF script | Worker script | name `dream-payroll-pdf`, module from `worker/dist/pdf-worker.js`, `compatibility_date` `2024-12-01` |
 | Service binding on `dream-payroll` | `services` binding | name `PDF_RENDERER`, service `dream-payroll-pdf` |
+| Service binding on `dream-payroll` | `services` binding | name `SELF`, service `dream-payroll` (this script; required for the pump chain) |
 | Cron on `dream-payroll` | trigger | `* * * * *` |
 | D1 binding | `d1_databases` | name `DB`, database `dream-payroll` (`6b050ce5-56d4-4eb4-8de7-c60d74ffc001`) |
-| Optional plain var | `vars` | `WORKER_PUBLIC_URL` = `https://dream-payroll.rdk-payroll.workers.dev` (not a secret; clicks store the request origin, the cron uses this only as a fallback) |
+
+A multipart script upload that sets `keep_bindings` to `["secret_text"]` keeps the secrets and drops every other binding unless you send them again in `metadata.bindings`. Include all three:
+
+```json
+{"type":"service","name":"SELF","service":"dream-payroll"}
+{"type":"service","name":"PDF_RENDERER","service":"dream-payroll-pdf"}
+{"type":"d1","name":"DB","id":"6b050ce5-56d4-4eb4-8de7-c60d74ffc001"}
+```
+
+Do not point the chain at `https://dream-payroll.rdk-payroll.workers.dev`. That URL is fine for the browser. It is not a subrequest target.
 
 Do not create a Queue or a Workflow. The bundles do not embed bindings.
 
@@ -68,7 +78,9 @@ An existing database grows these on the next payslip request (`ensurePipelineSch
 |---|---|
 | `jobs.worker_origin` | `ALTER TABLE jobs ADD COLUMN worker_origin TEXT NOT NULL DEFAULT ''` |
 | `job_items.deferred_until` | `ALTER TABLE job_items ADD COLUMN deferred_until TEXT NOT NULL DEFAULT ''` |
-| in-flight cap | `CREATE TABLE pipeline_slots (id INTEGER PRIMARY KEY CHECK (id = 1), inflight INTEGER NOT NULL DEFAULT 0)` and one row `(1, 0)` |
+| in-flight cap | `CREATE TABLE pipeline_slots (id INTEGER PRIMARY KEY CHECK (id = 1), inflight INTEGER NOT NULL DEFAULT 0, chain_failures INTEGER NOT NULL DEFAULT 0)` and one row `(1, 0, 0)` |
+| chain counter on an existing slots row | `ALTER TABLE pipeline_slots ADD COLUMN chain_failures INTEGER NOT NULL DEFAULT 0` |
+| status index | `DROP INDEX IF EXISTS idx_job_items_job` (it added a write on every insert and status change) |
 | daily send counter | `CREATE TABLE email_daily (day TEXT PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0)` |
 | setting | `INSERT INTO settings (key, value) VALUES ('EMAIL_DAILY_LIMIT', '500')` |
 

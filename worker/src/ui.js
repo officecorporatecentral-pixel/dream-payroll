@@ -687,6 +687,7 @@ async function pollPayslips(runId, panel, sendBtn) {
       el('p', { text: (g.uploaded || 0) + ' of ' + (g.total || 0) + ' uploaded. Failed ' + (g.failed || 0) + '.' }),
     ];
     if (s.confirmed) kids.push(msgBox('ok', s.confirmed));
+    if (s.chainFailures) kids.push(msgBox('bad', 'Chain errors: ' + s.chainFailures + '. The worker log says payslip chain failed. Slots are released so the job can continue.'));
     kids.push(el('p', { class:'hint', text: 'Email: queued ' + (em.queued || 0) + ', sent ' + (em.sent || 0) + ', failed ' + (em.failed || 0) + ', deferred ' + (em.deferred || 0) + '.' }));
     panel.replaceChildren(...kids);
     if (sendBtn) sendBtn.disabled = !s.canEmail;

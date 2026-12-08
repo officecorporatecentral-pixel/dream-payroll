@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  SLIPS_PER_INVOCATION, allowance, canStartEmail, emailRecipient, generateMessage,
-  isQuotaError, nextUtcDay, shouldQueueEmail, shouldQueuePdf,
+  SLIPS_PER_INVOCATION, allowance, canStartEmail, chainTransport, emailRecipient, generateMessage,
+  isQuotaError, nextUtcDay, shouldQueueEmail, shouldQueuePdf, slotsToStart,
 } from './pipeline.js';
 
 const done = { total: 3, uploaded: 3, pending: 0, working: 0, failed: 0 };
@@ -10,6 +10,15 @@ const mid = { total: 3, uploaded: 1, pending: 2, working: 0, failed: 0 };
 
 test('one slip per invocation so render stays inside 10 ms CPU', () => {
   assert.equal(SLIPS_PER_INVOCATION, 1);
+});
+
+test('the next pump uses the SELF binding and a tick fills every free slot', () => {
+  assert.equal(chainTransport(true), 'SELF');
+  assert.equal(chainTransport(false), 'missing');
+  assert.equal(slotsToStart(478, 0, 22), 22);
+  assert.equal(slotsToStart(10, 0, 22), 10);
+  assert.equal(slotsToStart(100, 22, 22), 0);
+  assert.equal(slotsToStart(100, 5, 22), 17);
 });
 
 test('email cannot start until every payslip is uploaded', () => {

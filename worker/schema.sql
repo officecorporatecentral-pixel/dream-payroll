@@ -227,7 +227,8 @@ CREATE TABLE IF NOT EXISTS job_items (
   UNIQUE (run_id, employee_id, kind)
 );
 
-CREATE INDEX IF NOT EXISTS idx_job_items_job ON job_items (job_id, status);
+-- No (job_id, status) index. It added a row write on every insert and status change.
+-- A few hundred items are a cheap scan against the 5 million row read budget.
 
 CREATE TABLE IF NOT EXISTS job_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,7 +256,8 @@ INSERT OR IGNORE INTO email_counter (id, test_sent) VALUES (1, 0);
 
 CREATE TABLE IF NOT EXISTS pipeline_slots (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  inflight INTEGER NOT NULL DEFAULT 0
+  inflight INTEGER NOT NULL DEFAULT 0,
+  chain_failures INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO pipeline_slots (id, inflight) VALUES (1, 0);
 
